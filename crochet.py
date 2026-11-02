@@ -685,9 +685,13 @@ class Store:
             projects = [p for p in projects
                         if kw.lower() in (p.name + p.needle).lower()]
 
-        lines = ["—— 线 · {} 条 ——".format(len(yarns))]
+        lines = ["—— 线 · {} 条{} ——".format(
+            len(yarns), "" if not kw or len(yarns) == len(self.yarns)
+            else "（从 {} 条里筛的）".format(len(self.yarns)))]
         lines += ["  " + y.show() for y in yarns] or ["  （空）"]
-        lines += ["", "—— 项目 · {} 个 ——".format(len(projects))]
+        lines += ["", "—— 项目 · {} 个{} ——".format(
+            len(projects), "" if not kw or len(projects) == len(self.projects)
+            else "（从 {} 个里筛的）".format(len(self.projects)))]
         if projects:
             for p in projects:
                 lines.append("  " + p.show(self).replace("\n", "\n  "))
@@ -918,6 +922,16 @@ def build_parser():
 
     s = sub.add_parser("show", aliases=["看"], help="看某个项目")
     s.add_argument("project", help="项目编号或名字")
+
+    # --data 也挂到每个子命令上，这样写在命令前后都行。
+    # default=SUPPRESS 是关键：子命令没写 --data 时不去覆盖前面那个值。
+    seen = set()
+    for sp in sub.choices.values():
+        if id(sp) in seen:
+            continue
+        seen.add(id(sp))
+        sp.add_argument("--data", default=argparse.SUPPRESS,
+                        help="存档路径（也可以写在命令前面）")
 
     return p
 
