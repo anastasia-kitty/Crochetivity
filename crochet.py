@@ -1,4 +1,4 @@
-# crochet.py —— 钩织小管家 V0.6
+# crochet.py —— 钩织小管家 V0.7
 #
 # V0.1 → V0.2 补上了：
 #   1. 自动存盘   —— 每次改动都写进 crochet_data.json，关掉再开数据还在
@@ -18,8 +18,11 @@
 # V0.5 → V0.6 补上了：
 #   8. 颜色按品牌分开 —— 同品牌同色号才合并；不同牌子有色差，混着算会误导
 #
+# V0.6 → V0.7：
+#   9. 长度改可选     —— 线长本来就是配角，不知道就不填，别卡在入库这一步
+#
 # 用法一（命令行）：
-#   py crochet.py 加线 苏苏姐家 四股牛奶棉 棉 50 130 12.8 --color 奶白 --code 01 --skeins 2
+#   py crochet.py 加线 苏苏姐家 四股牛奶棉 棉 50 5.90 --color 浅天蓝 --code 75 --skeins 3
 #   py crochet.py 加项目 小鲸鱼玩偶 2.5mm --total 60 --yarn w01:60
 #   py crochet.py 推进 小鲸鱼玩偶 60
 #   py crochet.py 收尾 小鲸鱼玩偶
@@ -197,10 +200,13 @@ class Yarn:
             colortxt = "{}号".format(self.color_code)
         else:
             colortxt = self.color
-        head = "{}{}·{} | {} | {} | {:g}g/{:g}m | {}".format(
+        size = "{:g}g".format(self.weight_g)
+        if self.length_m:
+            size += "/{:g}m".format(self.length_m)
+        head = "{}{}·{} | {} | {} | {} | {}".format(
             (self.yarn_id + " ") if self.yarn_id else "",
             self.brand, self.series, self.material,
-            colortxt, self.weight_g, self.length_m, _money(self.price))
+            colortxt, size, _money(self.price))
         return "{} | {}".format(head, self._stock_text())
 
     # —— 存盘 ——
@@ -904,7 +910,7 @@ def _finish_flow(store, project, usage_specs, yes):
 def build_parser():
     import argparse
     p = argparse.ArgumentParser(
-        prog="crochet.py", description="钩织小管家 V0.6 —— 管毛线库存，也管项目进度")
+        prog="crochet.py", description="钩织小管家 V0.7 —— 管毛线库存，也管项目进度")
     p.add_argument("--data", help="存档路径（默认脚本旁边的 crochet_data.json）")
     sub = p.add_subparsers(dest="cmd")
 
@@ -916,8 +922,9 @@ def build_parser():
     s.add_argument("series", help="系列")
     s.add_argument("material", help="材质")
     s.add_argument("weight", type=float, help="单团克重 g")
-    s.add_argument("length", type=float, help="单团长度 m")
     s.add_argument("price", type=float, help="单团价格")
+    s.add_argument("--length", type=float, default=0,
+                   help="单团长度 m（不知道就别填，不影响库存）")
     s.add_argument("--color", default="", help="颜色")
     s.add_argument("--code", default="", help="色号")
     s.add_argument("--skeins", type=int, default=1, help="买了几团（默认 1）")
@@ -1007,7 +1014,6 @@ def main(argv=None):
                                 args.weight, args.length, args.price,
                                 args.color, args.code, args.skeins))
         print("已入库 → " + y.show())
-
     elif cmd in ("add-project", "加项目"):
         specs = [_parse_yarn_spec(s) for s in args.yarn]
         p = store.add_project(Project(args.name, args.needle, link=args.link,
