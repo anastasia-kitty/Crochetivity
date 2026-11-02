@@ -1,0 +1,8 @@
+# 个人库存数据：每次改动都会变，不放进版本库
+crochet_data.json
+crochet_data.json.tmp
+crochet_data.json.broken
+
+# Python 编译缓存
+__pycache__/
+*.pyc
