@@ -1,17 +1,22 @@
-# crochet.py —— 钩织小管家 V0.3
+# crochet.py —— 钩织小管家 V0.4
 #
 # V0.1 → V0.2 补上了：
 #   1. 自动存盘   —— 每次改动都写进 crochet_data.json，关掉再开数据还在
 #   2. 库存扣减   —— Yarn 有「买了几团 / 已用多少克」，项目用料会真的从库存里扣
 #   3. 反向查询   —— 拿一条线，反查「我以前用它上过哪些针号、织过什么」
 #
-# V0.2 → V0.3 又补上了：
+# V0.2 → V0.3 补上了：
 #   4. 用完一团   —— 手上那团用光时记一笔，剩下的零头单独算，库存自动对齐到整团
 #   5. 同色系汇总 —— 同一种颜色买了好几个牌子/批次时，加起来还剩多少、够不够
+#
+# V0.3 → V0.4 补上了：
+#   6. 完工收尾   —— 项目织完时逐个核对实际用量、处理零头、把剩线放回库存
 #
 # 用法一（命令行）：
 #   py crochet.py 加线 苏苏姐家 四股牛奶棉 棉 50 130 12.8 --color 奶白 --code 01 --skeins 2
 #   py crochet.py 加项目 小鲸鱼玩偶 2.5mm --total 60 --yarn w01:60
+#   py crochet.py 推进 小鲸鱼玩偶 60
+#   py crochet.py 收尾 小鲸鱼玩偶
 #   py crochet.py 用完一团 奶白
 #   py crochet.py 同色 蓝
 #   py crochet.py 反查 w01
@@ -439,6 +444,41 @@ class Store:
         self.save()
         return rec
 
+    def set_usage(self, project, yarn, grams):
+        """把「某项目用了某线多少克」改成 grams，库存跟着补差。
+
+        V0.3 之前只能累加，记错了没法改 —— 收尾时核对用量就需要这个。
+        """
+        p = project if isinstance(project, Project) else self.project(project)
+        y = yarn if isinstance(yarn, Yarn) else self.yarn(yarn)
+        if p is None:
+            raise KeyError("没有这个项目：{}".format(project))
+        if y is None:
+            raise KeyError("没有这条线：{}".format(yarn))
+
+        rec = None
+        for r in p.yarns:
+            if r["yarn_id"] == y.yarn_id:
+                rec = r
+                break
+        if rec is None:
+            rec = p.link_yarn(y, 0)
+
+        old = rec["used_g"]
+        rec["used_g"] = grams
+        y.used_g += grams - old
+        self.save()
+        return rec
+
+    def complete(self, project):
+        """标成完工。不动进度数字 —— 少织的圈数不该被悄悄抹掉。"""
+        p = project if isinstance(project, Project) else self.project(project)
+        if p is None:
+            raise KeyError("没有这个项目：{}".format(project))
+        p.status = "完工"
+        self.save()
+        return p
+
     def finish_skein(self, yarn, force=False):
         """「手上这团用完了」。
 
@@ -667,10 +707,159 @@ def _parse_yarn_spec(spec):
     return spec.strip(), 0.0
 
 
+# —— 交互提问 ——
+#
+# 都做了 EOF 兜底：如果 stdin 不是终端（比如被管道接走、或者在批处理里跑），
+# input() 会抛 EOFError，这时直接采用默认值，绝不让程序卡住或崩掉。
+
+_YES_WORDS = ("y", "yes", "是", "好", "记", "要", "嗯", "对", "1")
+
+
+def _stdin_is_tty():
+    try:
+        return bool(sys.stdin and sys.stdin.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
+def _ask(prompt, default=""):
+    """问一句。输入不会被回显时（管道/重定向）自己补个换行，免得排版挤成一坨。"""
+    interactive = _stdin_is_tty()
+    try:
+        raw = input(prompt)
+    except EOFError:
+        if not interactive:
+            print()
+        return default
+    if not interactive:
+        print()
+    raw = raw.strip()
+    return raw or default
+
+
+def _ask_number(prompt, default):
+    """收个数字。顺手容忍「58g」「58 克」这种写法。"""
+    raw = _ask(prompt, "")
+    if not raw:
+        return default
+    m = re.search(r"\d+(?:\.\d+)?", raw)
+    return float(m.group()) if m else default
+
+
+def _ask_yes(prompt, default=True):
+    raw = _ask(prompt, "")
+    if not raw:
+        return default
+    return raw.lower() in _YES_WORDS
+
+
+def _finish_flow(store, project, usage_specs, yes):
+    """完工收尾：核对实际用量 → 处理零头 → 剩线归位 → 汇报。"""
+    overrides = {}
+    for spec in usage_specs:
+        rid, grams = _parse_yarn_spec(spec)
+        overrides[rid] = grams
+
+    print("🧶 收尾「{}」  进度 {}/{} {}".format(
+        project.name, project.current, project.total, project.unit))
+
+    pairs = []
+    for rec in project.yarns:
+        y = store.yarns.get(rec["yarn_id"])
+        if y is None:
+            print("   （跳过一条已经不在库存里的线：{}）".format(
+                rec["yarn_id"] or "未入库"))
+            continue
+        pairs.append((rec, y))
+
+    if not pairs:
+        store.complete(project)
+        print("   这个项目没登记用料，直接标成完工了。")
+        return 0
+
+    print()
+    print("① 核对实际用量 —— 回车就沿用已记的数字")
+    for rec, y in pairs:
+        old = rec["used_g"]
+        if y.yarn_id in overrides:
+            actual = overrides[y.yarn_id]
+        elif yes:
+            actual = old
+        else:
+            actual = _ask_number(
+                "   {} {} · 已记 {:g}g，实际用了多少？ [{:g}] ".format(
+                    y.yarn_id, y.short(), old, old), old)
+        if abs(actual - old) > 1e-9:
+            store.set_usage(project, y, actual)
+            print("      {} → {:g}g 改成 {:g}g，库存跟着补差".format(
+                y.yarn_id, old, actual))
+        else:
+            print("      {} → {:g}g ✓".format(y.yarn_id, actual))
+
+    print()
+    print("② 剩线怎么处理 —— 默认全部放回库存")
+    for rec, y in pairs:
+        if not y.weight_g:
+            if y.remain_g > 0:
+                print("      {} 剩 {:g}g → 放回库存（没记克重，不按团算）".format(
+                    y.yarn_id, y.remain_g))
+            continue
+        if y.remain_g <= 0:
+            if y.remain_g < 0:
+                print("      {} 已经用超 {:g}g 了，库存记成负数也不影响用 🐋".format(
+                    y.yarn_id, -y.remain_g))
+            else:
+                print("      {} 正好用完，库存 0g".format(y.yarn_id))
+            continue
+
+        whole = int(y.remain_g // y.weight_g)
+        loss = round(y.remain_g % y.weight_g, 6)
+
+        if loss < 1e-6 or loss > y.weight_g * 0.5:
+            # 正好整团、或者还剩大半团：都还能用，直接放回库存，不问
+            print("      {} 剩 {:g}g → 放回库存".format(y.yarn_id, y.remain_g))
+            continue
+
+        # 零头不到半团：可能是没用的碎头，也可能留着有用 ——
+        # 问一句，但默认「留着」。丢掉还能用的线是不可逆的，不能做成默认。
+        if whole:
+            print("      {} 剩 {:g}g = {} 整团 + {:g}g 零头".format(
+                y.yarn_id, y.remain_g, whole, loss))
+        else:
+            print("      {} 剩 {:g}g 零头".format(y.yarn_id, loss))
+
+        if yes or not _ask_yes(
+                "         这 {:g}g 不要了、记成零头吗？ [y/N] ".format(loss),
+                default=False):
+            print("         → 留着，放回库存")
+            continue
+
+        store.finish_skein(y, force=True)
+        print("         → 已记成零头，这条线剩 {:g}g".format(y.remain_g))
+
+    store.complete(project)
+
+    total_used = sum(rec["used_g"] for rec, y in pairs)
+    cost = sum((rec["used_g"] / y.weight_g) * y.price
+               for rec, y in pairs if y.weight_g)
+
+    print()
+    print("③ 收尾完成")
+    print("   ✅ {} 已标成完工，共用料 {:g}g，约值 {}".format(
+        project.name, total_used, _money(cost)))
+    if project.total and project.current < project.total:
+        print("   注意：进度停在 {}/{}，状态照样标了完工。".format(
+            project.current, project.total))
+    print()
+    for rec, y in pairs:
+        print("   " + y.show())
+    return 0
+
+
 def build_parser():
     import argparse
     p = argparse.ArgumentParser(
-        prog="crochet.py", description="钩织小管家 V0.3 —— 管毛线库存，也管项目进度")
+        prog="crochet.py", description="钩织小管家 V0.4 —— 管毛线库存，也管项目进度")
     p.add_argument("--data", help="存档路径（默认脚本旁边的 crochet_data.json）")
     sub = p.add_subparsers(dest="cmd")
 
@@ -701,6 +890,14 @@ def build_parser():
     s.add_argument("project", help="项目编号或名字")
     s.add_argument("yarn", help="线编号或关键字")
     s.add_argument("grams", type=float, help="用了多少克")
+
+    s = sub.add_parser("finish", aliases=["收尾"],
+                       help="项目织完了：核对实际用量、处理零头、把剩线放回库存")
+    s.add_argument("project", help="项目编号或名字")
+    s.add_argument("--usage", action="append", default=[], metavar="w01:58",
+                   help="直接指定实际用量，不问（可重复）；没写的才提问")
+    s.add_argument("--yes", "-y", action="store_true",
+                   help="全程用默认值：用量照旧、剩线全部放回库存，什么都不问")
 
     s = sub.add_parser("finish-skein", aliases=["用完一团"],
                        help="手上这团用完了：零头记损耗，库存对齐整团")
@@ -774,6 +971,12 @@ def main(argv=None):
         print("已记 {} 用了 {}g".format(p.name, args.grams))
         print("  " + y.show())
 
+    elif cmd in ("finish", "收尾"):
+        p = store.project(args.project)
+        if p is None:
+            return fail("没有这个项目：{}".format(args.project))
+        return _finish_flow(store, p, args.usage, args.yes)
+
     elif cmd in ("finish-skein", "用完一团"):
         y = store.yarn(args.yarn)
         if y is None:
@@ -793,7 +996,8 @@ def main(argv=None):
         store.advance(p, args.n)
         print(p.show(store))
         if p.done:
-            print("🎉 完工！别忘了把剩的线放回库存。")
+            print("🎉 完工！接着跑 `py crochet.py 收尾 {}`，趁线还在手边，"
+                  "把实际用量和剩线一次核对掉。".format(p.project_id))
 
     elif cmd in ("report", "反查"):
         print(store.yarn_report(args.yarn))
