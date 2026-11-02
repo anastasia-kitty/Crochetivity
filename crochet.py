@@ -1,4 +1,4 @@
-# crochet.py —— 钩织小管家 V0.5
+# crochet.py —— 钩织小管家 V0.6
 #
 # V0.1 → V0.2 补上了：
 #   1. 自动存盘   —— 每次改动都写进 crochet_data.json，关掉再开数据还在
@@ -14,6 +14,9 @@
 #
 # V0.4 → V0.5 补上了：
 #   7. 用掉/退回  —— 零碎小东西不建项目档案，但线照样要扣，否则库存虚高
+#
+# V0.5 → V0.6 补上了：
+#   8. 颜色按品牌分开 —— 同品牌同色号才合并；不同牌子有色差，混着算会误导
 #
 # 用法一（命令行）：
 #   py crochet.py 加线 苏苏姐家 四股牛奶棉 棉 50 130 12.8 --color 奶白 --code 01 --skeins 2
@@ -155,6 +158,27 @@ class Yarn:
         """一行短描述，给项目用料列表用"""
         return "{}·{} {}".format(self.brand, self.series, self.color or "未标色")
 
+    def color_label(self):
+        """这个颜色的显示名：有色号就带上色号。
+
+        苏苏姐家、雪妃尔这类品牌色号可靠，用「75号 浅天蓝」；
+        lifeyarn 色号不好记，只填颜色名就显示「浅宝蓝」。
+        """
+        if self.color_code and self.color:
+            return "{}号 {}".format(self.color_code, self.color)
+        if self.color_code:
+            return "{}号".format(self.color_code)
+        return self.color or "（未标色）"
+
+    def color_key(self):
+        """归组用的键：品牌 + 色号（没色号就用颜色名）。
+
+        不同品牌一律分开 —— 同名不同牌子的线有色差，混在一起算会误导。
+        同品牌同色号的多次购买会合并，那才真的是一回事。
+        """
+        ident = self.color_code or self.color
+        return (_squash(self.brand).lower(), normalize_color(ident))
+
     def _stock_text(self):
         if not self.weight_g:
             return "已用 {:g}g".format(self.used_g)
@@ -166,11 +190,17 @@ class Yarn:
         return txt
 
     def show(self):
-        code = "({})".format(self.color_code) if self.color_code else ""
-        head = "{}{}·{} | {} | {}{} | {:g}g/{:g}m | {}".format(
+        if self.color and self.color_code:
+            colortxt = "{}({})".format(self.color, self.color_code)
+        elif self.color_code:
+            # 只记得色号、叫不出颜色名，也别显示成 "(88)" 这种怪样子
+            colortxt = "{}号".format(self.color_code)
+        else:
+            colortxt = self.color
+        head = "{}{}·{} | {} | {} | {:g}g/{:g}m | {}".format(
             (self.yarn_id + " ") if self.yarn_id else "",
             self.brand, self.series, self.material,
-            self.color, code, self.weight_g, self.length_m, _money(self.price))
+            colortxt, self.weight_g, self.length_m, _money(self.price))
         return "{} | {}".format(head, self._stock_text())
 
     # —— 存盘 ——
@@ -529,22 +559,28 @@ class Store:
     # —— 同色系汇总：同一个颜色还剩多少 ——
 
     def color_groups(self, keyword=""):
-        """按颜色归组，返回 [{"color": 显示用原名, "yarns": [...]}]。"""
+        """按「品牌 + 色号/颜色名」归组。
+
+        同品牌同色号才合并；不同品牌即使颜色名一样也分开（有色差，混算会误导）。
+        """
         kw = normalize_color(keyword)
         groups = {}
         order = []
         for y in self.find_yarns():
-            key = normalize_color(y.color)
-            if kw and kw not in key and kw not in normalize_color(y.color_code):
+            key = y.color_key()
+            if kw and kw not in normalize_color(
+                    y.brand + y.series + y.material + y.color + y.color_code):
                 continue
             if key not in groups:
-                groups[key] = {"color": y.color or "（未标色）", "yarns": []}
+                groups[key] = {"color": y.color_label(),
+                               "brand": y.brand or "（无品牌）",
+                               "yarns": []}
                 order.append(key)
             groups[key]["yarns"].append(y)
         return [groups[k] for k in order]
 
     def _color_usage_hint(self, yarns):
-        """这个颜色的线，以前织过的项目最多用掉多少克 —— 用来判断够不够。"""
+        """这个色以前织过的项目最多用掉多少克 —— 用来判断够不够。"""
         ids = set(y.yarn_id for y in yarns)
         used = []
         for p in self.projects.values():
@@ -557,21 +593,20 @@ class Store:
         return "以前用这个色织过 {} 个项目，最多一次用了 {:g}g（{}）".format(
             len(used), grams, name)
 
+    @staticmethod
+    def _color_title(group):
+        return "{} · {}".format(group["brand"], group["color"])
+
     def color_report(self, keyword=""):
         groups = self.color_groups(keyword)
         if not groups:
             if keyword:
-                return "没有颜色里带「{}」的线".format(keyword)
+                return "没有匹配「{}」的颜色".format(keyword)
             return "库存里还没有线"
 
-        # 只有查具体颜色时才展开明细，不然「全部颜色」会刷屏
-        detail = bool(str(keyword).strip())
-
-        if detail:
-            blocks = []
-            for g in groups:
-                blocks.append(self._one_color(g, expand=True))
-            return "\n\n".join(blocks)
+        # 查具体颜色时展开明细，不然「全部颜色」会刷屏
+        if str(keyword).strip():
+            return "\n\n".join(self._one_color(g, expand=True) for g in groups)
 
         rows = []
         for g in groups:
@@ -579,13 +614,15 @@ class Store:
             sk = sum(max(y.remain_skeins, 0) for y in g["yarns"])
             val = sum(max(y.remain_skeins, 0) * y.price for y in g["yarns"])
             rows.append((left, g, sk, val))
-        rows.sort(key=lambda r: (-r[0], r[1]["color"]))
+        rows.sort(key=lambda r: (-r[0], self._color_title(r[1])))
 
-        widest = max(_width(r[1]["color"]) for r in rows)
-        lines = ["🎨 颜色汇总 · {} 个颜色（按剩余克数排）".format(len(rows))]
-        for left, g, sk, val in rows:
+        titles = [self._color_title(r[1]) for r in rows]
+        widest = max(_width(t) for t in titles)
+        lines = ["🎨 颜色汇总 · {} 组（同品牌同色号才合并，按剩余克数排）".format(
+            len(rows))]
+        for (left, g, sk, val), title in zip(rows, titles):
             lines.append("   · {}  {} 条 · 剩 {:g}g（≈{:.1f} 团）· 值 {}".format(
-                _pad(g["color"], widest), len(g["yarns"]), left, sk, _money(val)))
+                _pad(title, widest), len(g["yarns"]), left, sk, _money(val)))
         return "\n".join(lines)
 
     def _one_color(self, group, expand=False):
@@ -594,7 +631,7 @@ class Store:
         sk = sum(max(y.remain_skeins, 0) for y in yarns)
         val = sum(max(y.remain_skeins, 0) * y.price for y in yarns)
         lines = ["🎨 {} · {} 条线 / 剩 {:g}g（≈{:.1f} 团）/ 值 {}".format(
-            group["color"], len(yarns), left, sk, _money(val))]
+            self._color_title(group), len(yarns), left, sk, _money(val))]
         if expand:
             for y in yarns:
                 lines.append("   " + y.show())
@@ -676,7 +713,7 @@ class Store:
                     len(self.yarns), total_g, left_g, _money(value),
                     len(self.projects), len(wip))
         if colors:
-            text += "\n🎨 {} 个颜色（`同色` 看每个色还剩多少）".format(colors)
+            text += "\n🎨 {} 组颜色/色号（`同色` 看每种还剩多少）".format(colors)
         if waste:
             text += "\n🍂 已记零头 {:g}g".format(waste)
         return text
@@ -867,7 +904,7 @@ def _finish_flow(store, project, usage_specs, yes):
 def build_parser():
     import argparse
     p = argparse.ArgumentParser(
-        prog="crochet.py", description="钩织小管家 V0.5 —— 管毛线库存，也管项目进度")
+        prog="crochet.py", description="钩织小管家 V0.6 —— 管毛线库存，也管项目进度")
     p.add_argument("--data", help="存档路径（默认脚本旁边的 crochet_data.json）")
     sub = p.add_subparsers(dest="cmd")
 
@@ -923,9 +960,10 @@ def build_parser():
     s.add_argument("--force", action="store_true",
                    help="零头超过半团时也照丢（默认会拦一下）")
 
-    s = sub.add_parser("colors", aliases=["同色"], help="按颜色看还剩多少")
+    s = sub.add_parser("colors", aliases=["同色"],
+                       help="按「品牌 + 色号」看还剩多少（不同牌子有色差，不合并）")
     s.add_argument("keyword", nargs="?", default="",
-                   help="只看颜色里带这个字的（不写就列全部颜色）")
+                   help="只看品牌/颜色/色号里带这个字的（不写就全列）")
 
     s = sub.add_parser("advance", aliases=["推进"], help="推进进度")
     s.add_argument("project", help="项目编号或名字")
