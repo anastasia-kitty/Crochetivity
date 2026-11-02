@@ -1,4 +1,4 @@
-# crochet.py —— 钩织小管家 V0.4
+# crochet.py —— 钩织小管家 V0.5
 #
 # V0.1 → V0.2 补上了：
 #   1. 自动存盘   —— 每次改动都写进 crochet_data.json，关掉再开数据还在
@@ -12,12 +12,16 @@
 # V0.3 → V0.4 补上了：
 #   6. 完工收尾   —— 项目织完时逐个核对实际用量、处理零头、把剩线放回库存
 #
+# V0.4 → V0.5 补上了：
+#   7. 用掉/退回  —— 零碎小东西不建项目档案，但线照样要扣，否则库存虚高
+#
 # 用法一（命令行）：
 #   py crochet.py 加线 苏苏姐家 四股牛奶棉 棉 50 130 12.8 --color 奶白 --code 01 --skeins 2
 #   py crochet.py 加项目 小鲸鱼玩偶 2.5mm --total 60 --yarn w01:60
 #   py crochet.py 推进 小鲸鱼玩偶 60
 #   py crochet.py 收尾 小鲸鱼玩偶
 #   py crochet.py 用完一团 奶白
+#   py crochet.py 用掉 浅宝蓝 15
 #   py crochet.py 同色 蓝
 #   py crochet.py 反查 w01
 #   py crochet.py 列
@@ -863,7 +867,7 @@ def _finish_flow(store, project, usage_specs, yes):
 def build_parser():
     import argparse
     p = argparse.ArgumentParser(
-        prog="crochet.py", description="钩织小管家 V0.4 —— 管毛线库存，也管项目进度")
+        prog="crochet.py", description="钩织小管家 V0.5 —— 管毛线库存，也管项目进度")
     p.add_argument("--data", help="存档路径（默认脚本旁边的 crochet_data.json）")
     sub = p.add_subparsers(dest="cmd")
 
@@ -894,6 +898,16 @@ def build_parser():
     s.add_argument("project", help="项目编号或名字")
     s.add_argument("yarn", help="线编号或关键字")
     s.add_argument("grams", type=float, help="用了多少克")
+
+    s = sub.add_parser("consume", aliases=["用掉"],
+                       help="扣库存但不建项目：零碎小东西（玩偶、杯垫）用这条")
+    s.add_argument("yarn", help="线编号或关键字")
+    s.add_argument("grams", type=float, help="用了多少克")
+
+    s = sub.add_parser("restore", aliases=["退回"],
+                       help="记错了把线加回库存")
+    s.add_argument("yarn", help="线编号或关键字")
+    s.add_argument("grams", type=float, help="退回多少克")
 
     s = sub.add_parser("finish", aliases=["收尾"],
                        help="项目织完了：核对实际用量、处理零头、把剩线放回库存")
@@ -983,6 +997,26 @@ def main(argv=None):
             return fail("没有这条线：{}".format(args.yarn))
         store.use(p, y, args.grams)
         print("已记 {} 用了 {}g".format(p.name, args.grams))
+        print("  " + y.show())
+
+    elif cmd in ("consume", "用掉"):
+        y = store.yarn(args.yarn)
+        if y is None:
+            return fail("没有这条线：{}".format(args.yarn))
+        if args.grams <= 0:
+            return fail("克数得是正的；要是记多了想加回去，用 `退回`")
+        store.consume(y, args.grams)
+        print("已扣掉 {}g（不建项目，只记账）".format(args.grams))
+        print("  " + y.show())
+
+    elif cmd in ("restore", "退回"):
+        y = store.yarn(args.yarn)
+        if y is None:
+            return fail("没有这条线：{}".format(args.yarn))
+        if args.grams <= 0:
+            return fail("克数得是正的")
+        store.restore(y, args.grams)
+        print("已退回 {}g 到库存".format(args.grams))
         print("  " + y.show())
 
     elif cmd in ("finish", "收尾"):
