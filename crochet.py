@@ -1,4 +1,4 @@
-# crochet.py —— 钩织小管家 V0.7
+# crochet.py —— 钩织小管家 V0.8
 #
 # V0.1 → V0.2 补上了：
 #   1. 自动存盘   —— 每次改动都写进 crochet_data.json，关掉再开数据还在
@@ -21,10 +21,15 @@
 # V0.6 → V0.7：
 #   9. 长度改可选     —— 线长本来就是配角，不知道就不填，别卡在入库这一步
 #
+# V0.7 → V0.8 补上了：
+#   10. 接着织        —— 在织的项目按晾了多久排队，一眼恢复针号、图解、剩线
+#                        隔几个月重新拿起半成品时，不用再翻三个命令拼信息
+#
 # 用法一（命令行）：
 #   py crochet.py 加线 苏苏姐家 四股牛奶棉 棉 50 5.90 --color 浅天蓝 --code 75 --skeins 3
 #   py crochet.py 加项目 小鲸鱼玩偶 2.5mm --total 60 --yarn w01:60
 #   py crochet.py 推进 小鲸鱼玩偶 60
+#   py crochet.py 接着织
 #   py crochet.py 收尾 小鲸鱼玩偶
 #   py crochet.py 用完一团 奶白
 #   py crochet.py 用掉 浅宝蓝 15
@@ -42,6 +47,7 @@
 #   print(store.yarn_report(y.yarn_id))
 
 from pathlib import Path
+from datetime import datetime
 import json
 import re
 import sys
@@ -112,6 +118,22 @@ def _width(text):
 def _pad(text, width):
     """按显示宽度补空格，让中文表格能对齐。"""
     return text + " " * max(0, width - _width(text))
+
+
+def _gap_text(days):
+    """把「晾了多少天」说成人话。"""
+    if days is None:
+        return "时间未知（老记录没有时间戳）"
+    if days <= 0:
+        return "今天动过"
+    if days == 1:
+        return "昨天动过"
+    if days < 30:
+        return "晾了 {} 天".format(days)
+    months = days // 30
+    if months < 12:
+        return "晾了 {} 天（约 {} 个月）".format(days, months)
+    return "晾了 {} 天（一年多了）".format(days)
 
 
 class Yarn:
@@ -240,7 +262,7 @@ class Project:
     """
 
     def __init__(self, name, needle, yarns=None, link="", current=0, total=0,
-                 unit="圈", project_id="", status="在织"):
+                 unit="圈", project_id="", status="在织", updated=""):
         self.name = name
         self.needle = needle        # 针号（自由文本，查的时候会自动归一）
         self.yarns = []             # 用料：[{"yarn_id": ..., "used_g": ...}]
@@ -250,10 +272,27 @@ class Project:
         self.unit = unit            # 圈 / 行
         self.project_id = project_id
         self.status = status        # 在织 / 完工
+        self.updated = updated      # 最后一次动过的时刻（ISO 字符串，可为空）
         self._pending = []          # 还没入库的 Yarn 对象，Store.add_project 时补登记
 
         for item in (yarns or []):
             self.link_yarn(item)
+
+    def touch(self):
+        """记下“刚刚动过”。推进、用料、收尾都会调用它。"""
+        self.updated = datetime.now().isoformat(timespec="seconds")
+        return self.updated
+
+    def idle_days(self, now=None):
+        """晾了多少天。没有记录、或格式不对时返回 None（老存档就是这样）。"""
+        if not self.updated:
+            return None
+        try:
+            then = datetime.fromisoformat(self.updated)
+        except (TypeError, ValueError):
+            return None
+        seconds = ((now or datetime.now()) - then).total_seconds()
+        return max(0, int(seconds // 86400))
 
     def link_yarn(self, item, used_g=0):
         """登记一条用料。item 可以是 Yarn 对象，也可以是 {"yarn_id":..,"used_g":..}。"""
@@ -311,7 +350,7 @@ class Project:
             "project_id": self.project_id, "name": self.name, "needle": self.needle,
             "yarns": [dict(r) for r in self.yarns], "link": self.link,
             "current": self.current, "total": self.total, "unit": self.unit,
-            "status": self.status,
+            "status": self.status, "updated": self.updated,
         }
 
     @classmethod
@@ -319,7 +358,8 @@ class Project:
         p = cls(name=d.get("name", ""), needle=d.get("needle", ""),
                 link=d.get("link", ""), current=d.get("current", 0),
                 total=d.get("total", 0), unit=d.get("unit", "圈"),
-                project_id=d.get("project_id", ""), status=d.get("status", "在织"))
+                project_id=d.get("project_id", ""), status=d.get("status", "在织"),
+                updated=d.get("updated", ""))
         for rec in d.get("yarns", []):
             p.yarns.append({"yarn_id": rec.get("yarn_id", ""),
                             "used_g": rec.get("used_g", 0)})
@@ -412,6 +452,7 @@ class Store:
             obj = self.add_yarn(obj)
             rec["yarn_id"] = obj.yarn_id
         project._pending = []
+        project.touch()          # 开项目也算“动过”
         self.projects[project.project_id] = project
         self.save()
         return project
@@ -481,6 +522,7 @@ class Store:
             raise KeyError("没有这条线：{}".format(yarn))
         rec = p.link_yarn(y, grams)
         y.used_g += grams
+        p.touch()
         self.save()
         return rec
 
@@ -507,6 +549,7 @@ class Store:
         old = rec["used_g"]
         rec["used_g"] = grams
         y.used_g += grams - old
+        p.touch()
         self.save()
         return rec
 
@@ -516,6 +559,7 @@ class Store:
         if p is None:
             raise KeyError("没有这个项目：{}".format(project))
         p.status = "完工"
+        p.touch()
         self.save()
         return p
 
@@ -657,8 +701,58 @@ class Store:
             p.current = p.total
             if p.status == "在织":
                 p.status = "完工"
+        p.touch()
         self.save()
         return p
+
+    # —— 接着织：在织的项目按晾了多久排队 ——
+
+    def resume_report(self):
+        """最该被想起来的排最前面：晾得越久越靠前。"""
+        wip = [p for p in self.projects.values() if not p.done]
+        if not wip:
+            if self.projects:
+                return "没有在织中的项目了，都完工了 🎉"
+            return "还没有项目。用 `加项目` 开一个？"
+
+        now = datetime.now()
+
+        def sort_key(p):
+            days = p.idle_days(now)
+            # 有时间戳的排前面；同组内晾得越久越靠前；再按名字稳定排序
+            return (days is None, -(days or 0), p.name)
+
+        wip.sort(key=sort_key)
+
+        blocks = ["🧶 在织中 {} 个 · 按晾的时间排（最该想起来的在最上面）".format(len(wip))]
+        for p in wip:
+            lines = ["", "🧶 {} · {}".format(p.name, _gap_text(p.idle_days(now)))]
+
+            prog = "{}/{}{}".format(p.current, p.total, p.unit)
+            if p.total:
+                prog += "（{:.0f}%）".format(p.percent)
+            lines.append("   针 {} ｜ 进度 {}".format(p.needle, prog))
+
+            if p.link:
+                lines.append("   图解：{}".format(p.link))
+
+            if not p.yarns:
+                lines.append("   用料：（未登记）")
+            for rec in p.yarns:
+                y = self.yarns.get(rec["yarn_id"])
+                if y is None:
+                    lines.append("   用料：（{} 已不在库存）".format(
+                        rec["yarn_id"] or "未入库的线"))
+                    continue
+                if y.remain_g < 0:
+                    stock = "⚠️ 这条线已超用 {:g}g".format(-y.remain_g)
+                else:
+                    stock = "这条线还剩 {:g}g".format(y.remain_g)
+                lines.append("   用料：{} ｜ 本项目 {:g}g ｜ {}".format(
+                    y.short(), rec["used_g"], stock))
+
+            blocks.append("\n".join(lines))
+        return "\n".join(blocks)
 
     # —— 反向查询：这条线，我用过几号针 ——
 
@@ -910,7 +1004,7 @@ def _finish_flow(store, project, usage_specs, yes):
 def build_parser():
     import argparse
     p = argparse.ArgumentParser(
-        prog="crochet.py", description="钩织小管家 V0.7 —— 管毛线库存，也管项目进度")
+        prog="crochet.py", description="钩织小管家 V0.8 —— 管毛线库存，也管项目进度")
     p.add_argument("--data", help="存档路径（默认脚本旁边的 crochet_data.json）")
     sub = p.add_subparsers(dest="cmd")
 
@@ -981,6 +1075,9 @@ def build_parser():
 
     s = sub.add_parser("show", aliases=["看"], help="看某个项目")
     s.add_argument("project", help="项目编号或名字")
+
+    sub.add_parser("resume", aliases=["接着织"],
+                   help="在织的项目按晾了多久排队，一眼恢复针号/图解/剩线")
 
     # --data 也挂到每个子命令上，这样写在命令前后都行。
     # default=SUPPRESS 是关键：子命令没写 --data 时不去覆盖前面那个值。
@@ -1096,6 +1193,9 @@ def main(argv=None):
 
     elif cmd in ("show", "看"):
         print(store.project_report(args.project))
+
+    elif cmd in ("resume", "接着织"):
+        print(store.resume_report())
 
     else:
         parser.print_help()
