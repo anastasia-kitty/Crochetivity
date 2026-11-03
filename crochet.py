@@ -1,4 +1,4 @@
-# crochet.py —— 钩织小管家 V0.9
+# crochet.py —— 钩织小管家 V0.10
 #
 # V0.1 → V0.2 补上了：
 #   1. 自动存盘   —— 每次改动都写进 crochet_data.json，关掉再开数据还在
@@ -29,6 +29,11 @@
 #   11. 补录旧项目    —— 加项目 新增 --current（织到哪了）和 --last（最后动过），
 #                        半路接手的老项目也能一次录对，不用靠 推进 去凑
 #   12. 价格改可选    —— 不记得单价也能入库，统计里会标注「N 条线没填价格」
+#
+# V0.9 → V0.10 补上了：
+#   13. 改线 / 改项目 —— 录错了能改，不用手改 JSON。
+#                        改项目 还能把「最后动过」调回去 —— 因为 用线 会把
+#                        时间刷成今天，补录历史用量之后得能改回来
 #
 # 用法一（命令行）：
 #   py crochet.py 加线 苏苏姐家 四股牛奶棉 棉 50 5.90 --color 浅天蓝 --code 75 --skeins 3
@@ -1035,7 +1040,7 @@ def _finish_flow(store, project, usage_specs, yes):
 def build_parser():
     import argparse
     p = argparse.ArgumentParser(
-        prog="crochet.py", description="钩织小管家 V0.9 —— 管毛线库存，也管项目进度")
+        prog="crochet.py", description="钩织小管家 V0.10 —— 管毛线库存，也管项目进度")
     p.add_argument("--data", help="存档路径（默认脚本旁边的 crochet_data.json）")
     sub = p.add_subparsers(dest="cmd")
 
@@ -1101,6 +1106,24 @@ def build_parser():
                        help="按「品牌 + 色号」看还剩多少（不同牌子有色差，不合并）")
     s.add_argument("keyword", nargs="?", default="",
                    help="只看品牌/颜色/色号里带这个字的（不写就全列）")
+
+    # 改线：只改你写了的字段。SUPPRESS 用来区分「没写」和「写成了空」
+    s = sub.add_parser("edit-yarn", aliases=["改线"],
+                       help="改一条线的信息（价格、颜色、色号、团数…）")
+    s.add_argument("yarn", help="线编号或关键字")
+    for opt in ("brand", "series", "material", "color", "code"):
+        s.add_argument("--" + opt, default=argparse.SUPPRESS)
+    for opt, typ in (("price", float), ("skeins", int),
+                     ("weight", float), ("length", float)):
+        s.add_argument("--" + opt, type=typ, default=argparse.SUPPRESS)
+
+    s = sub.add_parser("edit-project", aliases=["改项目"],
+                       help="改项目信息（名字、针号、图解、进度、最后动过的日期）")
+    s.add_argument("project", help="项目编号或名字")
+    for opt in ("name", "needle", "link", "unit", "last"):
+        s.add_argument("--" + opt, default=argparse.SUPPRESS)
+    for opt in ("total", "current"):
+        s.add_argument("--" + opt, type=int, default=argparse.SUPPRESS)
 
     s = sub.add_parser("advance", aliases=["推进"], help="推进进度")
     s.add_argument("project", help="项目编号或名字")
@@ -1222,6 +1245,62 @@ def main(argv=None):
 
     elif cmd in ("colors", "同色"):
         print(store.color_report(args.keyword))
+
+    elif cmd in ("edit-yarn", "改线"):
+        y = store.yarn(args.yarn)
+        if y is None:
+            return fail("没有这条线：{}".format(args.yarn))
+        # 参数名 -> Yarn 上的属性名
+        mapping = (("brand", "brand"), ("series", "series"),
+                   ("material", "material"), ("color", "color"),
+                   ("code", "color_code"), ("price", "price"),
+                   ("skeins", "skeins"), ("weight", "weight_g"),
+                   ("length", "length_m"))
+        changed = []
+        for key, attr in mapping:
+            if hasattr(args, key):          # SUPPRESS：没写就没有这个属性
+                setattr(y, attr, getattr(args, key))
+                changed.append(key)
+        if not changed:
+            return fail("没说改什么。比如：改线 {} --price 19.8".format(y.yarn_id))
+        store.save()
+        print("已更新 {}：{}".format(y.yarn_id, "、".join(changed)))
+        print("  " + y.show())
+
+    elif cmd in ("edit-project", "改项目"):
+        p = store.project(args.project)
+        if p is None:
+            return fail("没有这个项目：{}".format(args.project))
+        mapping = (("name", "name"), ("needle", "needle"),
+                   ("link", "link"), ("unit", "unit"),
+                   ("total", "total"), ("current", "current"))
+        changed = []
+        for key, attr in mapping:
+            if hasattr(args, key):
+                setattr(p, attr, getattr(args, key))
+                changed.append(key)
+
+        # 进度可能因此满格
+        if p.total and p.current >= p.total and p.status == "在织":
+            p.current = p.total
+            p.status = "完工"
+
+        # --last 最后处理：默认算「刚动过」，写明了就按写的来
+        if hasattr(args, "last"):
+            last = _parse_day(args.last)
+            if last:
+                p.updated = last
+                changed.append("last")
+            else:
+                print("⚠️ 认不出这个日期：{}（写成 2026-09-24 这样）".format(args.last))
+        else:
+            p.touch()
+
+        if not changed:
+            return fail("没说改什么。比如：改项目 {} --current 20".format(p.project_id))
+        store.save()
+        print("已更新 {}：{}".format(p.project_id, "、".join(changed)))
+        print(p.show(store))
 
     elif cmd in ("advance", "推进"):
         p = store.project(args.project)
