@@ -1,4 +1,4 @@
-# crochet.py —— 钩织小管家 V0.8
+# crochet.py —— 钩织小管家 V0.9
 #
 # V0.1 → V0.2 补上了：
 #   1. 自动存盘   —— 每次改动都写进 crochet_data.json，关掉再开数据还在
@@ -24,6 +24,11 @@
 # V0.7 → V0.8 补上了：
 #   10. 接着织        —— 在织的项目按晾了多久排队，一眼恢复针号、图解、剩线
 #                        隔几个月重新拿起半成品时，不用再翻三个命令拼信息
+#
+# V0.8 → V0.9 补上了：
+#   11. 补录旧项目    —— 加项目 新增 --current（织到哪了）和 --last（最后动过），
+#                        半路接手的老项目也能一次录对，不用靠 推进 去凑
+#   12. 价格改可选    —— 不记得单价也能入库，统计里会标注「N 条线没填价格」
 #
 # 用法一（命令行）：
 #   py crochet.py 加线 苏苏姐家 四股牛奶棉 棉 50 5.90 --color 浅天蓝 --code 75 --skeins 3
@@ -118,6 +123,27 @@ def _width(text):
 def _pad(text, width):
     """按显示宽度补空格，让中文表格能对齐。"""
     return text + " " * max(0, width - _width(text))
+
+
+def _parse_day(text):
+    """把 '2026-09-24' / '2026/9/24' / '2026-09-24 20:30' 转成 ISO 时间串。
+
+    认不出来就返回空字符串 —— 宁可当作没填，也不要瞎猜一个日期。
+    """
+    s = str(text).strip().replace("/", "-").replace("年", "-")
+    s = s.replace("月", "-").replace("日", "")
+    if not s:
+        return ""
+    try:
+        return datetime.fromisoformat(s).isoformat(timespec="seconds")
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M"):
+        try:
+            return datetime.strptime(s, fmt).isoformat(timespec="seconds")
+        except ValueError:
+            continue
+    return ""
 
 
 def _gap_text(days):
@@ -807,10 +833,15 @@ class Store:
         wip = [p for p in self.projects.values() if not p.done]
         waste = sum(y.waste_g for y in self.yarns.values())
         colors = len(self.color_groups())
+        no_price = sum(1 for y in self.yarns.values() if not y.price)
+
+        value_txt = _money(value)
+        if no_price:
+            value_txt += "（{} 条线没填价格，没算进来）".format(no_price)
 
         text = ("📦 藏线 {} 条 / {:g}g（剩 {:g}g）/ 价值 {}\n"
                 "🧶 项目 {} 个，在织 {} 个").format(
-                    len(self.yarns), total_g, left_g, _money(value),
+                    len(self.yarns), total_g, left_g, value_txt,
                     len(self.projects), len(wip))
         if colors:
             text += "\n🎨 {} 组颜色/色号（`同色` 看每种还剩多少）".format(colors)
@@ -1004,7 +1035,7 @@ def _finish_flow(store, project, usage_specs, yes):
 def build_parser():
     import argparse
     p = argparse.ArgumentParser(
-        prog="crochet.py", description="钩织小管家 V0.8 —— 管毛线库存，也管项目进度")
+        prog="crochet.py", description="钩织小管家 V0.9 —— 管毛线库存，也管项目进度")
     p.add_argument("--data", help="存档路径（默认脚本旁边的 crochet_data.json）")
     sub = p.add_subparsers(dest="cmd")
 
@@ -1016,7 +1047,8 @@ def build_parser():
     s.add_argument("series", help="系列")
     s.add_argument("material", help="材质")
     s.add_argument("weight", type=float, help="单团克重 g")
-    s.add_argument("price", type=float, help="单团价格")
+    s.add_argument("price", type=float, nargs="?", default=0,
+                   help="单团价格（不记得可以不填，不影响库存）")
     s.add_argument("--length", type=float, default=0,
                    help="单团长度 m（不知道就别填，不影响库存）")
     s.add_argument("--color", default="", help="颜色")
@@ -1028,9 +1060,13 @@ def build_parser():
     s.add_argument("needle", help="针号，如 2.5mm")
     s.add_argument("--link", default="", help="教程/图解链接")
     s.add_argument("--total", type=int, default=0, help="总圈数/行数")
+    s.add_argument("--current", type=int, default=0,
+                   help="已经织到哪了（补录半成品时用，不用再跑一次 推进）")
     s.add_argument("--unit", default="圈", help="进度单位（默认 圈）")
     s.add_argument("--yarn", action="append", default=[], metavar="w01:60",
                    help="用料，可重复：--yarn w01:60 --yarn w02:20")
+    s.add_argument("--last", default="",
+                   help="最后动过是哪天（YYYY-MM-DD）；补录旧项目时很有用")
 
     s = sub.add_parser("use", aliases=["用线"], help="登记用料并扣库存")
     s.add_argument("project", help="项目编号或名字")
@@ -1114,7 +1150,8 @@ def main(argv=None):
     elif cmd in ("add-project", "加项目"):
         specs = [_parse_yarn_spec(s) for s in args.yarn]
         p = store.add_project(Project(args.name, args.needle, link=args.link,
-                                      total=args.total, unit=args.unit))
+                                      total=args.total, unit=args.unit,
+                                      current=args.current))
         # 项目先建好拿到编号，再逐个登记用料（这样才会扣库存）
         for rid, grams in specs:
             y = store.yarn(rid)
@@ -1125,6 +1162,14 @@ def main(argv=None):
                 store.use(p, y, grams)
             else:
                 p.link_yarn(y)
+        # 补录旧项目时把「最后动过」调回去 —— 必须放在 use() 之后，
+        # 因为 use() 会 touch() 成当前时间。
+        if args.last:
+            last = _parse_day(args.last)
+            if last:
+                p.updated = last
+            else:
+                print("⚠️ 认不出这个日期：{}（写成 2026-09-24 这样）".format(args.last))
         store.save()
         print("已开项目 →")
         print(p.show(store))
