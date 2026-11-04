@@ -1,4 +1,4 @@
-# crochet.py —— 钩织小管家 V0.10
+# crochet.py —— 钩织小管家 V0.11
 #
 # V0.1 → V0.2 补上了：
 #   1. 自动存盘   —— 每次改动都写进 crochet_data.json，关掉再开数据还在
@@ -34,6 +34,10 @@
 #   13. 改线 / 改项目 —— 录错了能改，不用手改 JSON。
 #                        改项目 还能把「最后动过」调回去 —— 因为 用线 会把
 #                        时间刷成今天，补录历史用量之后得能改回来
+#
+# V0.10 → V0.11 补上了：
+#   14. 够不够        —— 按「已用 ÷ 进度」外推整件要多少，对比库存，
+#                        提前告诉你撑不撑得到完工
 #
 # 用法一（命令行）：
 #   py crochet.py 加线 苏苏姐家 四股牛奶棉 棉 50 5.90 --color 浅天蓝 --code 75 --skeins 3
@@ -484,6 +488,10 @@ class Store:
             rec["yarn_id"] = obj.yarn_id
         project._pending = []
         project.touch()          # 开项目也算“动过”
+        # 一次就录满进度（补录已完工的项目）时，直接算完工，别留个 100% 还在织的怪东西
+        if project.total and project.current >= project.total and project.status == "在织":
+            project.current = project.total
+            project.status = "完工"
         self.projects[project.project_id] = project
         self.save()
         return project
@@ -785,6 +793,79 @@ class Store:
             blocks.append("\n".join(lines))
         return "\n".join(blocks)
 
+    # —— 够不够：按已用和进度外推，这条线撑不撑得到完工 ——
+
+    def enough_report(self, project=None):
+        """project 为空时，把所有在织的项目都算一遍。"""
+        if project is None or project == "":
+            wip = [p for p in self.projects.values() if not p.done]
+            if not wip:
+                return "没有在织中的项目，没什么可算的。"
+            return "\n\n".join(self._enough_one(p) for p in wip)
+
+        p = project if isinstance(project, Project) else self.project(project)
+        if p is None:
+            return "没有这个项目：{}".format(project)
+        return self._enough_one(p)
+
+    def _enough_one(self, p):
+        head = "🧶 {}".format(p.name)
+        if p.total:
+            head += " · 进度 {}/{}（{:.0f}%）".format(p.current, p.total, p.percent)
+        else:
+            head += " · 进度 {}（没设总数）".format(p.current)
+
+        if not p.yarns:
+            return head + "\n   还没登记用料，算不了。"
+
+        if p.done:
+            used = sum(r["used_g"] for r in p.yarns)
+            return head + "\n   已经完工了，实际用料 {:g}g。".format(used)
+
+        frac = (p.current / p.total) if p.total else 0.0
+        lines = [head]
+        projected = 0
+
+        for rec in p.yarns:
+            y = self.yarns.get(rec["yarn_id"])
+            used = rec["used_g"]
+            if y is None:
+                lines.append("   （{} 已不在库存，跳过）".format(
+                    rec["yarn_id"] or "未入库的线"))
+                continue
+
+            block = ["   {}".format(y.short())]
+            if used <= 0:
+                block.append("      还没记用量，推不了 —— 补一笔："
+                             "用线 {} {} 克数".format(p.project_id, y.yarn_id))
+            elif frac <= 0:
+                block.append("      已用 {:g}g，但进度还是 0，没法按比例推".format(used))
+            else:
+                projected += 1
+                total_need = used / frac          # 整件预计要吃多少
+                still = total_need - used         # 接下来还得吃多少
+                avail = y.remain_g                # 这条线手上还有多少
+                surplus = avail - still
+
+                block.append(
+                    "      已用 {:g}g → 整件约需 {:g}g，还差 {:g}g；这条线剩 {:g}g".format(
+                        used, total_need, still, avail))
+                if surplus < -1e-9:
+                    block.append("      ⚠️ 还差 {:g}g 才够".format(-surplus))
+                elif surplus < 1e-9:
+                    block.append("      ⚡ 刚好够，一点余量都没有")
+                elif still > 0 and surplus < still * 0.1:
+                    block.append("      ⚡ 只余 {:g}g，余量很薄".format(surplus))
+                else:
+                    block.append("      ✅ 够，余 {:g}g".format(surplus))
+            lines.append("\n".join(block))
+
+        if projected:
+            lines.append("")
+            lines.append("   （按「已用 ÷ 进度」外推，只有一组数据，误差可能不小 —— "
+                         "织到一半再记一次用量能收紧）")
+        return "\n".join(lines)
+
     # —— 反向查询：这条线，我用过几号针 ——
 
     def projects_using(self, yarn):
@@ -1040,7 +1121,7 @@ def _finish_flow(store, project, usage_specs, yes):
 def build_parser():
     import argparse
     p = argparse.ArgumentParser(
-        prog="crochet.py", description="钩织小管家 V0.10 —— 管毛线库存，也管项目进度")
+        prog="crochet.py", description="钩织小管家 V0.11 —— 管毛线库存，也管项目进度")
     p.add_argument("--data", help="存档路径（默认脚本旁边的 crochet_data.json）")
     sub = p.add_subparsers(dest="cmd")
 
@@ -1137,6 +1218,11 @@ def build_parser():
 
     sub.add_parser("resume", aliases=["接着织"],
                    help="在织的项目按晾了多久排队，一眼恢复针号/图解/剩线")
+
+    s = sub.add_parser("enough", aliases=["够不够"],
+                       help="按已用和进度外推：这条线撑不撑得到完工")
+    s.add_argument("project", nargs="?", default="",
+                   help="项目编号或名字；不写就把在织的都算一遍")
 
     # --data 也挂到每个子命令上，这样写在命令前后都行。
     # default=SUPPRESS 是关键：子命令没写 --data 时不去覆盖前面那个值。
@@ -1320,6 +1406,9 @@ def main(argv=None):
 
     elif cmd in ("resume", "接着织"):
         print(store.resume_report())
+
+    elif cmd in ("enough", "够不够"):
+        print(store.enough_report(args.project))
 
     else:
         parser.print_help()
