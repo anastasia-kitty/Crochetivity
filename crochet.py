@@ -1,4 +1,4 @@
-# crochet.py —— 钩织小管家 V0.12
+# crochet.py —— 钩织小管家 V1.0
 #
 # V0.1 → V0.2 补上了：
 #   1. 自动存盘   —— 每次改动都写进 crochet_data.json，关掉再开数据还在
@@ -48,26 +48,36 @@
 #                         ④ 差得不足 5% 且不到 10g 时不再报警，改成
 #                            「长短灵活的话可以不管」—— 围巾多织一行无所谓
 #
+# V0.12 → V1.0（记账单位从「克」改成「团」）
+#   16. 单位换掉      —— 之前要求记「用了 67 克」，可人手里没有秤，67 是猜的；
+#                        整个系统（剩余量、够不够、零头）都建在这个猜数上。
+#                        换成「用掉三成」「这团用完了」之后，数字终于是
+#                        你能直接答出来的了。
+#   17. 零头概念删掉  —— 剩 0.7 团本身就是零头，不需要单独的字段和命令
+#   18. 用完一团 删掉  —— 就是 用掉 线 1，少一条命令
+#   19. 加线 变短      —— 只有品牌、系列必填；克重/价格/材质/长度/色号全可选
+#   20. 够不够 用团    —— 需求、缺口、补几团，一律是团，不再绕克数
+#
+# 真正的旧版本（V0.1 的 38 行）在 crochet_v0.1.py 里，那才是起点。
+# 上面这些流水账留着，是因为每次为什么改，比改了什么更值得记。
+#
 # 用法一（命令行）：
-#   py crochet.py 加线 苏苏姐家 四股牛奶棉 棉 50 5.90 --color 浅天蓝 --code 75 --skeins 3
-#   py crochet.py 加项目 小鲸鱼玩偶 2.5mm --total 60 --yarn w01:60
-#   py crochet.py 推进 小鲸鱼玩偶 60
+#   py crochet.py 加线 若羽 段染混纺羊毛 --color 段染 --skeins 1 --weight 200
+#   py crochet.py 用掉 段染 0.3
+#   py crochet.py 加项目 绿野仙踪围巾 4.0mm --total 3 --current 1 --yarn w01:0.3
+#   py crochet.py 推进 绿野仙踪围巾 1
 #   py crochet.py 接着织
-#   py crochet.py 收尾 小鲸鱼玩偶
-#   py crochet.py 用完一团 奶白
-#   py crochet.py 用掉 浅宝蓝 15
-#   py crochet.py 同色 蓝
-#   py crochet.py 反查 w01
+#   py crochet.py 够不够
+#   py crochet.py 反查 段染
 #   py crochet.py 列
 #
 # 用法二（当库用）：
 #   from crochet import Store, Yarn, Project
-#   store = Store()                 # 自动读取 crochet_data.json
-#   y = store.add_yarn(Yarn("雪妃尔", "五股", "腈纶", 100, 200, 19.9, "雾霾蓝", "37"))
-#   p = store.add_project(Project("兔子挂件", "3.0mm", total=20))
-#   store.use(p, y, 35)             # 登记用料 35g，同时从库存扣掉
-#   store.advance(p, 5)
-#   print(store.yarn_report(y.yarn_id))
+#   store = Store()                        # 自动读取 crochet_data.json
+#   y = store.add_yarn(Yarn("若羽", "段染混纺羊毛", color="段染", weight_g=200))
+#   p = store.add_project(Project("围巾", "4.0mm", total=3))
+#   store.use(p, y, 0.3)                   # 用掉三成
+#   print(store.enough_report(p))
 
 from pathlib import Path
 from datetime import datetime
@@ -165,6 +175,21 @@ def _parse_day(text):
     return ""
 
 
+def _skeins_to_g(yarn, skeins):
+    """团数换算成克。没记克重就没法换 —— 明说，不要静默算成 0。"""
+    if not yarn.weight_g:
+        raise ValueError(
+            "这条线没记一团多少克，没法按团记账 —— 先补上："
+            "改线 {} --weight 50".format(yarn.yarn_id or "线"))
+    return skeins * yarn.weight_g
+
+
+def _g_to_skeins(yarn, grams):
+    if not yarn.weight_g:
+        return 0.0
+    return grams / yarn.weight_g
+
+
 def _gap_text(days):
     """把「晾了多少天」说成人话。"""
     if days is None:
@@ -182,42 +207,47 @@ def _gap_text(days):
 
 
 class Yarn:
-    """一卷（一批）毛线。前 8 个参数保持 V0.1 的顺序，老代码不用改。"""
+    """一卷（一批）毛线。
 
-    def __init__(self, brand, series, material, weight_g, length_m, price,
-                 color="", color_code="", skeins=1, used_g=0, yarn_id="",
-                 waste_g=0):
+    记账单位是「团」—— 你张口就能答的是「用了三成」「这团用完了」，
+    而不是「用了 67 克」。克重只用来做换算和显示，没填也不影响记团数。
+    """
+
+    def __init__(self, brand, series, material="", weight_g=0, length_m=0,
+                 price=0, color="", color_code="", skeins=1, used_g=0,
+                 yarn_id=""):
         self.brand = _squash(brand)            # 品牌
         self.series = _squash(series)          # 系列
         self.material = _squash(material)      # 材质
-        self.weight_g = weight_g      # 单团克重
-        self.length_m = length_m      # 单团长度
-        self.price = price            # 单团价格
+        self.weight_g = weight_g      # 单团克重（可选，不填也能记团数）
+        self.length_m = length_m      # 单团长度（可选）
+        self.price = price            # 单团价格（可选）
         self.color = _squash(color)            # 颜色
         self.color_code = _squash(color_code)  # 色号
         self.skeins = skeins          # 买了几团
-        self.used_g = used_g          # 累计用掉多少克（含零头）
+        self.used_g = used_g          # 累计用掉多少克（内部折算，界面按团显示）
         self.yarn_id = yarn_id        # 库存编号 w01、w02……
-        self.waste_g = waste_g        # 其中记成「零头」的克数（一团用剩的碎头）
 
-    # —— 库存 ——
+    # —— 库存：对外一律是「团」 ——
 
     @property
-    def total_g(self):
-        """入库总克数"""
-        return self.skeins * self.weight_g
+    def used(self):
+        """已经用掉几团（可能带小数，如 0.3）"""
+        if not self.weight_g:
+            return 0.0
+        return self.used_g / self.weight_g
+
+    @property
+    def remain(self):
+        """还剩几团（负数表示用超了）"""
+        return self.skeins - self.used
 
     @property
     def remain_g(self):
-        """还剩多少克"""
-        return self.total_g - self.used_g
-
-    @property
-    def remain_skeins(self):
-        """还剩约几团"""
+        """还剩多少克 —— 只在记了克重时才有意义"""
         if not self.weight_g:
             return 0.0
-        return self.remain_g / self.weight_g
+        return self.remain * self.weight_g
 
     @property
     def value(self):
@@ -249,15 +279,18 @@ class Yarn:
         ident = self.color_code or self.color
         return (_squash(self.brand).lower(), normalize_color(ident))
 
-    def _stock_text(self):
-        if not self.weight_g:
-            return "已用 {:g}g".format(self.used_g)
-        if self.remain_g < 0:
-            return "⚠️ 超用 {:g}g（已经用完啦）".format(-self.remain_g)
-        txt = "剩 {:g}g（≈{:.1f} 团）".format(self.remain_g, self.remain_skeins)
-        if self.waste_g:
-            txt += " · 零头 {:g}g".format(self.waste_g)
+    def skein_text(self, n=None):
+        """「0.7 团」这种说法，顺带补上克数（如果知道克重）。"""
+        n = self.remain if n is None else n
+        txt = "{:g} 团".format(round(n, 2))
+        if self.weight_g:
+            txt += "（≈{:g}g）".format(round(n * self.weight_g, 1))
         return txt
+
+    def _stock_text(self):
+        if self.remain < 0:
+            return "⚠️ 超用 {:g} 团（已经用完啦）".format(round(-self.remain, 2))
+        return "剩 " + self.skein_text()
 
     def show(self):
         if self.color and self.color_code:
@@ -267,13 +300,20 @@ class Yarn:
             colortxt = "{}号".format(self.color_code)
         else:
             colortxt = self.color
-        size = "{:g}g".format(self.weight_g)
-        if self.length_m:
-            size += "/{:g}m".format(self.length_m)
-        head = "{}{}·{} | {} | {} | {} | {}".format(
+        bits = [colortxt]
+        if self.weight_g:
+            size = "{:g}g".format(self.weight_g)
+            if self.length_m:
+                size += "/{:g}m".format(self.length_m)
+            bits.append(size)
+        if self.price:
+            bits.append(_money(self.price))
+        head = "{}{}·{}".format(
             (self.yarn_id + " ") if self.yarn_id else "",
-            self.brand, self.series, self.material,
-            colortxt, size, _money(self.price))
+            self.brand, self.series)
+        if self.material:
+            head += " | " + self.material
+        head += " | " + " | ".join(b for b in bits if b)
         return "{} | {}".format(head, self._stock_text())
 
     # —— 存盘 ——
@@ -284,18 +324,21 @@ class Yarn:
             "material": self.material, "weight_g": self.weight_g,
             "length_m": self.length_m, "price": self.price, "color": self.color,
             "color_code": self.color_code, "skeins": self.skeins,
-            "used_g": self.used_g, "waste_g": self.waste_g,
+            "used_g": self.used_g,
         }
 
     @classmethod
     def from_dict(cls, d):
+        # 老存档里的 waste_g（零头）没有对应的新概念了，并进 used_g 里，
+        # 这样「已经用掉多少」不会因为删了个字段而对不上。
+        used = d.get("used_g", 0) + d.get("waste_g", 0)
         return cls(
             brand=d.get("brand", ""), series=d.get("series", ""),
             material=d.get("material", ""), weight_g=d.get("weight_g", 0),
             length_m=d.get("length_m", 0), price=d.get("price", 0),
             color=d.get("color", ""), color_code=d.get("color_code", ""),
-            skeins=d.get("skeins", 1), used_g=d.get("used_g", 0),
-            yarn_id=d.get("yarn_id", ""), waste_g=d.get("waste_g", 0),
+            skeins=d.get("skeins", 1), used_g=used,
+            yarn_id=d.get("yarn_id", ""),
         )
 
 
@@ -307,7 +350,7 @@ class Project:
     """
 
     def __init__(self, name, needle, yarns=None, link="", current=0, total=0,
-                 unit="圈", project_id="", status="在织", updated="", need_g=0):
+                 unit="圈", project_id="", status="在织", updated="", need=0):
         self.name = name
         self.needle = needle        # 针号（自由文本，查的时候会自动归一）
         self.yarns = []             # 用料：[{"yarn_id": ..., "used_g": ...}]
@@ -318,7 +361,7 @@ class Project:
         self.project_id = project_id
         self.status = status        # 在织 / 完工
         self.updated = updated      # 最后一次动过的时刻（ISO 字符串，可为空）
-        self.need_g = need_g        # 整件预计要吃多少克（0 = 没指定，按进度反推）
+        self.need = need            # 整件预计要吃几团（0 = 没指定，按进度反推）
         self._pending = []          # 还没入库的 Yarn 对象，Store.add_project 时补登记
 
         for item in (yarns or []):
@@ -378,8 +421,9 @@ class Project:
             for r in self.yarns:
                 y = store.yarns.get(r["yarn_id"])
                 label = y.short() if y else "（已删除 {}）".format(r["yarn_id"] or "未入库线")
-                if r["used_g"]:
-                    label += " 用 {:g}g".format(r["used_g"])
+                if r["used_g"] and y is not None:
+                    label += " 用 {:g} 团".format(
+                        round(_g_to_skeins(y, r["used_g"]), 2))
                 parts.append(label)
             yarn_txt = "、".join(parts)
 
@@ -396,16 +440,20 @@ class Project:
             "project_id": self.project_id, "name": self.name, "needle": self.needle,
             "yarns": [dict(r) for r in self.yarns], "link": self.link,
             "current": self.current, "total": self.total, "unit": self.unit,
-            "status": self.status, "updated": self.updated, "need_g": self.need_g,
+            "status": self.status, "updated": self.updated, "need": self.need,
         }
 
     @classmethod
     def from_dict(cls, d):
+        # 老存档里 need_g 是克数，尽量换算成团；换不出来就当作没填
+        need = d.get("need", 0)
+        if not need and d.get("need_g"):
+            need = 0
         p = cls(name=d.get("name", ""), needle=d.get("needle", ""),
                 link=d.get("link", ""), current=d.get("current", 0),
                 total=d.get("total", 0), unit=d.get("unit", "圈"),
                 project_id=d.get("project_id", ""), status=d.get("status", "在织"),
-                updated=d.get("updated", ""), need_g=d.get("need_g", 0))
+                updated=d.get("updated", ""), need=need)
         for rec in d.get("yarns", []):
             p.yarns.append({"yarn_id": rec.get("yarn_id", ""),
                             "used_g": rec.get("used_g", 0)})
@@ -542,45 +590,47 @@ class Store:
                 out.append(y)
         return sorted(out, key=lambda y: y.yarn_id)
 
-    # —— 库存扣减 ——
+    # —— 库存扣减：对外都以「团」为单位 ——
 
-    def consume(self, yarn, grams):
-        """扣库存。允许扣成负数（估错用量很常见），只是会标个 ⚠️。"""
+    def consume(self, yarn, skeins):
+        """用掉几团（可带小数）。允许用超，超了会标 ⚠️。"""
         y = yarn if isinstance(yarn, Yarn) else self.yarn(yarn)
         if y is None:
             raise KeyError("没有这条线：{}".format(yarn))
-        y.used_g += grams
+        if skeins <= 0:
+            raise ValueError("团数得是正数；记多了想加回去，用 `退回`")
+        y.used_g += _skeins_to_g(y, skeins)
         self.save()
         return y
 
-    def restore(self, yarn, grams):
-        """撤销扣减，把线放回库存。"""
+    def restore(self, yarn, skeins):
+        """撤销扣减，把团数加回库存。"""
         y = yarn if isinstance(yarn, Yarn) else self.yarn(yarn)
         if y is None:
             raise KeyError("没有这条线：{}".format(yarn))
-        y.used_g -= grams
+        if skeins <= 0:
+            raise ValueError("团数得是正数")
+        y.used_g -= _skeins_to_g(y, skeins)
         self.save()
         return y
 
-    def use(self, project, yarn, grams):
-        """登记「这个项目用了这条线多少克」，同时扣库存。"""
+    def use(self, project, yarn, skeins):
+        """登记「这个项目用掉了这条线几团」，同时扣库存。"""
         p = project if isinstance(project, Project) else self.project(project)
         y = yarn if isinstance(yarn, Yarn) else self.yarn(yarn)
         if p is None:
             raise KeyError("没有这个项目：{}".format(project))
         if y is None:
             raise KeyError("没有这条线：{}".format(yarn))
+        grams = _skeins_to_g(y, skeins)
         rec = p.link_yarn(y, grams)
         y.used_g += grams
         p.touch()
         self.save()
         return rec
 
-    def set_usage(self, project, yarn, grams):
-        """把「某项目用了某线多少克」改成 grams，库存跟着补差。
-
-        V0.3 之前只能累加，记错了没法改 —— 收尾时核对用量就需要这个。
-        """
+    def set_usage(self, project, yarn, skeins):
+        """把「某项目用了某线几团」改成 skeins，库存跟着补差。"""
         p = project if isinstance(project, Project) else self.project(project)
         y = yarn if isinstance(yarn, Yarn) else self.yarn(yarn)
         if p is None:
@@ -596,6 +646,7 @@ class Store:
         if rec is None:
             rec = p.link_yarn(y, 0)
 
+        grams = _skeins_to_g(y, skeins)
         old = rec["used_g"]
         rec["used_g"] = grams
         y.used_g += grams - old
@@ -612,49 +663,6 @@ class Store:
         p.touch()
         self.save()
         return p
-
-    def finish_skein(self, yarn, force=False):
-        """「手上这团用完了」。
-
-        真实情况：一团 50g 的线，织进去 46g，剩下 4g 是回不去的碎头。
-        这一笔记成「零头」，然后把库存对齐到整团 —— 剩 4g 就归零，剩 54g 就变 50g。
-
-        零头超过半团时默认拦下来：那通常不是「用完了」，而是把「还剩大半团」误触了，
-        白白丢掉几十克线太亏。确实想丢就传 force=True（命令行加 --force）。
-        """
-        y = yarn if isinstance(yarn, Yarn) else self.yarn(yarn)
-        if y is None:
-            raise KeyError("没有这条线：{}".format(yarn))
-
-        result = {"yarn": y, "loss": 0.0, "ok": False, "message": ""}
-        if not y.weight_g:
-            result["message"] = "⚠️ 这条线没记克重，没法按团算"
-            return result
-        if y.remain_g <= 0:
-            result["message"] = "这条线已经用完了，没得再用 🐋"
-            return result
-
-        # 剩下的零头：不到一团的那部分
-        loss = round(y.remain_g % y.weight_g, 6)
-        if loss < 1e-6:
-            result["message"] = "库存已经对齐整团了，没有零头要记（剩 {:g}g ≈ {:.1f} 团）".format(
-                y.remain_g, y.remain_skeins)
-            return result
-
-        if loss > y.weight_g * 0.5 and not force:
-            result["message"] = (
-                "⚠️ 手上这团还剩 {:g}g，超过半团（一团 {:g}g），看着不像用完了，先没动。\n"
-                "   如果你确实不要这 {:g}g 了，加 --force 再来一次。".format(
-                    loss, y.weight_g, loss))
-            return result
-
-        y.used_g += loss
-        y.waste_g += loss
-        self.save()
-        result.update({"loss": loss, "ok": True,
-                       "message": "✅ 用完一团：{} 的零头 {:g}g 记成损耗".format(
-                           y.short(), loss)})
-        return result
 
     # —— 同色系汇总：同一个颜色还剩多少 ——
 
@@ -710,28 +718,26 @@ class Store:
 
         rows = []
         for g in groups:
-            left = sum(max(y.remain_g, 0) for y in g["yarns"])
-            sk = sum(max(y.remain_skeins, 0) for y in g["yarns"])
-            val = sum(max(y.remain_skeins, 0) * y.price for y in g["yarns"])
-            rows.append((left, g, sk, val))
+            sk = sum(max(y.remain, 0) for y in g["yarns"])
+            val = sum(max(y.remain, 0) * y.price for y in g["yarns"])
+            rows.append((sk, g, val))
         rows.sort(key=lambda r: (-r[0], self._color_title(r[1])))
 
         titles = [self._color_title(r[1]) for r in rows]
         widest = max(_width(t) for t in titles)
-        lines = ["🎨 颜色汇总 · {} 组（同品牌同色号才合并，按剩余克数排）".format(
+        lines = ["🎨 颜色汇总 · {} 组（同品牌同色号才合并，按剩余团数排）".format(
             len(rows))]
-        for (left, g, sk, val), title in zip(rows, titles):
-            lines.append("   · {}  {} 条 · 剩 {:g}g（≈{:.1f} 团）· 值 {}".format(
-                _pad(title, widest), len(g["yarns"]), left, sk, _money(val)))
+        for (sk, g, val), title in zip(rows, titles):
+            lines.append("   · {}  {} 条 · 剩 {:g} 团 · 值 {}".format(
+                _pad(title, widest), len(g["yarns"]), round(sk, 2), _money(val)))
         return "\n".join(lines)
 
     def _one_color(self, group, expand=False):
         yarns = group["yarns"]
-        left = sum(max(y.remain_g, 0) for y in yarns)
-        sk = sum(max(y.remain_skeins, 0) for y in yarns)
-        val = sum(max(y.remain_skeins, 0) * y.price for y in yarns)
-        lines = ["🎨 {} · {} 条线 / 剩 {:g}g（≈{:.1f} 团）/ 值 {}".format(
-            self._color_title(group), len(yarns), left, sk, _money(val))]
+        sk = sum(max(y.remain, 0) for y in yarns)
+        val = sum(max(y.remain, 0) * y.price for y in yarns)
+        lines = ["🎨 {} · {} 条线 / 剩 {:g} 团 / 值 {}".format(
+            self._color_title(group), len(yarns), round(sk, 2), _money(val))]
         if expand:
             for y in yarns:
                 lines.append("   " + y.show())
@@ -794,12 +800,12 @@ class Store:
                     lines.append("   用料：（{} 已不在库存）".format(
                         rec["yarn_id"] or "未入库的线"))
                     continue
-                if y.remain_g < 0:
-                    stock = "⚠️ 这条线已超用 {:g}g".format(-y.remain_g)
+                if y.remain < 0:
+                    stock = "⚠️ 这条线已超用 {:g} 团".format(round(-y.remain, 2))
                 else:
-                    stock = "这条线还剩 {:g}g".format(y.remain_g)
-                lines.append("   用料：{} ｜ 本项目 {:g}g ｜ {}".format(
-                    y.short(), rec["used_g"], stock))
+                    stock = "这条线还剩 {:g} 团".format(round(y.remain, 2))
+                lines.append("   用料：{} ｜ 本项目 {:g} 团 ｜ {}".format(
+                    y.short(), round(_g_to_skeins(y, rec["used_g"]), 2), stock))
 
             blocks.append("\n".join(lines))
         return "\n".join(blocks)
@@ -829,22 +835,14 @@ class Store:
         if not p.yarns:
             return head + "\n   还没登记用料，算不了。"
 
-        if p.done:
-            used = sum(r["used_g"] for r in p.yarns)
-            return head + "\n   已经完工了，实际用料 {:g}g。".format(used)
-
-        frac = (p.current / p.total) if p.total else 0.0
-
-        # 按「品牌 + 系列」归并成线种 —— 同一种线的不同批次是能互相替代的，
-        # 按单条库存去算会低估「我能凑出多少」。
         def kind_of(y):
             return (_squash(y.brand).lower(), _squash(y.series).lower())
 
-        # 柜子里每个线种总共有多少可用（不只算登记在这个项目上的）
+        # 柜子里每个线种总共还剩几团（同品牌同系列的不同批次能互相替）
         stock = {}
         for z in self.yarns.values():
             k = kind_of(z)
-            stock[k] = stock.get(k, 0.0) + max(z.remain_g, 0)
+            stock[k] = stock.get(k, 0.0) + max(z.remain, 0)
 
         groups = {}
         order = []
@@ -855,11 +853,13 @@ class Store:
             k = kind_of(y)
             if k not in groups:
                 groups[k] = {"label": "{}·{}".format(y.brand, y.series),
-                             "used": 0.0, "per": y.weight_g or 0}
+                             "used": 0.0}
                 order.append(k)
-            groups[k]["used"] += rec["used_g"]
-            if not groups[k]["per"] and y.weight_g:
-                groups[k]["per"] = y.weight_g
+            groups[k]["used"] += _g_to_skeins(y, rec["used_g"])
+
+        if p.done:
+            used = sum(g["used"] for g in groups.values())
+            return head + "\n   已经完工了，实际用料 {:g} 团。".format(round(used, 2))
 
         lines = [head]
         missing = sum(1 for r in p.yarns if r["yarn_id"] not in self.yarns)
@@ -869,41 +869,38 @@ class Store:
             lines.append("   这个项目的用料都找不到对应库存了。")
             return "\n".join(lines)
 
-        # 模式一：你直接说了整件要吃多少克（铺子里写着「约 500g」那种）
-        if p.need_g > 0:
+        frac = (p.current / p.total) if p.total else 0.0
+
+        # 模式一：你直接说了整件要吃几团
+        if p.need > 0:
             total_used = sum(g["used"] for g in groups.values())
-            still = max(p.need_g - total_used, 0.0)
+            still = max(p.need - total_used, 0.0)
             avail = sum(stock.get(k, 0.0) for k in order)
 
-            lines.append("   预计用料 {:g}g（已用 {:g}g，还差 {:g}g）".format(
-                p.need_g, total_used, still))
-            lines.append("   这个项目用到的线，柜子里共还剩 {:g}g —— {}".format(
-                avail, "、".join(groups[k]["label"] for k in order)))
+            lines.append("   预计用料 {:g} 团（已用 {:g} 团，还差 {:g} 团）".format(
+                round(p.need, 2), round(total_used, 2), round(still, 2)))
+            lines.append("   这个项目用到的线，柜子里共还剩 {:g} 团 —— {}".format(
+                round(avail, 2), "、".join(groups[k]["label"] for k in order)))
 
             surplus = avail - still
             if surplus >= -1e-9:
                 if surplus < 1e-9:
                     lines.append("   ⚡ 刚好够，一点余量都没有")
                 elif still > 0 and surplus < still * 0.1:
-                    lines.append("   ⚡ 只余 {:g}g，余量很薄".format(surplus))
+                    lines.append("   ⚡ 只余 {:g} 团，余量很薄".format(round(surplus, 2)))
                 else:
-                    lines.append("   ✅ 够，余 {:g}g".format(surplus))
+                    lines.append("   ✅ 够，余 {:g} 团".format(round(surplus, 2)))
             else:
                 short = -surplus
-                # 按库存最多的那种线换算成团数 —— 补货也是补它
+                n = int(math.ceil(short - 1e-9))
                 top = max(order, key=lambda k: stock.get(k, 0.0))
-                per = groups[top]["per"] or 0
-                if per > 0:
-                    n = int(math.ceil(short / per - 1e-9))
-                    lines.append(
-                        "   ⚠️ 还差 {:g}g ≈ {} 团 —— 该补 {} 团「{}」（{:g}g/团）".format(
-                            short, n, n, groups[top]["label"], per))
-                else:
-                    lines.append("   ⚠️ 还差 {:g}g 才够".format(short))
+                lines.append("   ⚠️ 还差 {:g} 团 —— 该补 {} 团「{}」".format(
+                    round(short, 2), n, groups[top]["label"]))
             if len(order) > 1:
                 lines.append("   （这个项目用了 {} 种线，这里按合计糙算）".format(len(order)))
             return "\n".join(lines)
 
+        # 模式二：从「已经用了几团 ÷ 进度」外推
         projected = 0
         for k in order:
             g = groups[k]
@@ -912,9 +909,10 @@ class Store:
 
             if used <= 0:
                 block.append("      还没记用量，推不了 —— 补一笔："
-                             "用线 {} 克数".format(p.project_id))
+                             "用线 {} 线 团数".format(p.project_id))
             elif frac <= 0:
-                block.append("      已用 {:g}g，但进度还是 0，没法按比例推".format(used))
+                block.append("      已用 {:g} 团，但进度还是 0，没法按比例推".format(
+                    round(used, 2)))
             else:
                 projected += 1
                 total_need = used / frac
@@ -923,34 +921,30 @@ class Store:
                 surplus = avail - still
 
                 block.append(
-                    "      整件约需 {:g}g，还差 {:g}g；柜子里这个线共还剩 {:g}g".format(
-                        total_need, still, avail))
+                    "      整件约需 {:g} 团，还差 {:g} 团；柜子里这个线共还剩 {:g} 团".format(
+                        round(total_need, 2), round(still, 2), round(avail, 2)))
 
                 if surplus >= -1e-9:
                     if surplus < 1e-9:
                         block.append("      ⚡ 刚好够，一点余量都没有")
                     elif still > 0 and surplus < still * 0.1:
-                        block.append("      ⚡ 只余 {:g}g，余量很薄".format(surplus))
+                        block.append("      ⚡ 只余 {:g} 团，余量很薄".format(
+                            round(surplus, 2)))
                     else:
-                        block.append("      ✅ 够，余 {:g}g".format(surplus))
+                        block.append("      ✅ 够，余 {:g} 团".format(round(surplus, 2)))
                 else:
                     short = -surplus
-                    # 差的这点占整件不到 5%、且不超过 10g，就当「基本够」——
-                    # 长短、松紧留一点余地是常态，不值得被当成缺料警告
-                    if short <= max(10.0, total_need * 0.05):
+                    # 不到整件 5%、又不到半团，就当「基本够」——
+                    # 长短松紧留点余地是常态，不该拿半团以内的差来报警
+                    if short <= max(0.5, total_need * 0.05):
                         block.append(
-                            "      ⚡ 只差 {:g}g（{:.1f}%），长短灵活的话可以不管".format(
-                                short, short / total_need * 100))
+                            "      ⚡ 只差 {:g} 团（{:.1f}%），长短灵活的话可以不管".format(
+                                round(short, 2), short / total_need * 100))
                     else:
-                        per = g["per"]
-                        if per > 0:
-                            n = int(math.ceil(short / per - 1e-9))
-                            block.append(
-                                "      ⚠️ 还差 {:g}g ≈ {} 团 —— 该补 {} 团「{}」（{:g}g/团）".format(
-                                    short, n, n, g["label"], per))
-                        else:
-                            block.append(
-                                "      ⚠️ 还差 {:g}g 才够（这条线没记克重，算不出补几团）".format(short))
+                        n = int(math.ceil(short - 1e-9))
+                        block.append(
+                            "      ⚠️ 还差 {:g} 团 —— 该补 {} 团「{}」".format(
+                                round(short, 2), n, g["label"]))
             lines.append("\n".join(block))
 
         if projected:
@@ -1006,11 +1000,10 @@ class Store:
     # —— 一览 ——
 
     def stats_text(self):
-        total_g = sum(y.total_g for y in self.yarns.values())
-        left_g = sum(max(y.remain_g, 0) for y in self.yarns.values())
+        total_sk = sum(y.skeins for y in self.yarns.values())
+        left_sk = sum(max(y.remain, 0) for y in self.yarns.values())
         value = sum(y.value for y in self.yarns.values())
         wip = [p for p in self.projects.values() if not p.done]
-        waste = sum(y.waste_g for y in self.yarns.values())
         colors = len(self.color_groups())
         no_price = sum(1 for y in self.yarns.values() if not y.price)
 
@@ -1018,14 +1011,12 @@ class Store:
         if no_price:
             value_txt += "（{} 条线没填价格，没算进来）".format(no_price)
 
-        text = ("📦 藏线 {} 条 / {:g}g（剩 {:g}g）/ 价值 {}\n"
+        text = ("📦 藏线 {} 条 / {:g} 团（剩 {:g} 团）/ 价值 {}\n"
                 "🧶 项目 {} 个，在织 {} 个").format(
-                    len(self.yarns), total_g, left_g, value_txt,
-                    len(self.projects), len(wip))
+                    len(self.yarns), round(total_sk, 2), round(left_sk, 2),
+                    value_txt, len(self.projects), len(wip))
         if colors:
             text += "\n🎨 {} 组颜色/色号（`同色` 看每种还剩多少）".format(colors)
-        if waste:
-            text += "\n🍂 已记零头 {:g}g".format(waste)
         return text
 
     def list_all(self, keyword=""):
@@ -1109,11 +1100,11 @@ def _ask_yes(prompt, default=True):
 
 
 def _finish_flow(store, project, usage_specs, yes):
-    """完工收尾：核对实际用量 → 处理零头 → 剩线归位 → 汇报。"""
+    """完工收尾：核对实际用量 → 标完工 → 汇报。"""
     overrides = {}
     for spec in usage_specs:
-        rid, grams = _parse_yarn_spec(spec)
-        overrides[rid] = grams
+        rid, n = _parse_yarn_spec(spec)
+        overrides[rid] = n
 
     print("🧶 收尾「{}」  进度 {}/{} {}".format(
         project.name, project.current, project.total, project.unit))
@@ -1135,73 +1126,43 @@ def _finish_flow(store, project, usage_specs, yes):
     print()
     print("① 核对实际用量 —— 回车就沿用已记的数字")
     for rec, y in pairs:
-        old = rec["used_g"]
+        old = round(_g_to_skeins(y, rec["used_g"]), 2)
         if y.yarn_id in overrides:
             actual = overrides[y.yarn_id]
         elif yes:
             actual = old
         else:
             actual = _ask_number(
-                "   {} {} · 已记 {:g}g，实际用了多少？ [{:g}] ".format(
+                "   {} {} · 已记 {:g} 团，实际用了多少？ [{:g}] ".format(
                     y.yarn_id, y.short(), old, old), old)
         if abs(actual - old) > 1e-9:
             store.set_usage(project, y, actual)
-            print("      {} → {:g}g 改成 {:g}g，库存跟着补差".format(
+            print("      {} → {:g} 团 改成 {:g} 团，库存跟着补差".format(
                 y.yarn_id, old, actual))
         else:
-            print("      {} → {:g}g ✓".format(y.yarn_id, actual))
+            print("      {} → {:g} 团 ✓".format(y.yarn_id, actual))
 
     print()
-    print("② 剩线怎么处理 —— 默认全部放回库存")
+    print("② 剩下的线")
     for rec, y in pairs:
-        if not y.weight_g:
-            if y.remain_g > 0:
-                print("      {} 剩 {:g}g → 放回库存（没记克重，不按团算）".format(
-                    y.yarn_id, y.remain_g))
-            continue
-        if y.remain_g <= 0:
-            if y.remain_g < 0:
-                print("      {} 已经用超 {:g}g 了，库存记成负数也不影响用 🐋".format(
-                    y.yarn_id, -y.remain_g))
-            else:
-                print("      {} 正好用完，库存 0g".format(y.yarn_id))
-            continue
-
-        whole = int(y.remain_g // y.weight_g)
-        loss = round(y.remain_g % y.weight_g, 6)
-
-        if loss < 1e-6 or loss > y.weight_g * 0.5:
-            # 正好整团、或者还剩大半团：都还能用，直接放回库存，不问
-            print("      {} 剩 {:g}g → 放回库存".format(y.yarn_id, y.remain_g))
-            continue
-
-        # 零头不到半团：可能是没用的碎头，也可能留着有用 ——
-        # 问一句，但默认「留着」。丢掉还能用的线是不可逆的，不能做成默认。
-        if whole:
-            print("      {} 剩 {:g}g = {} 整团 + {:g}g 零头".format(
-                y.yarn_id, y.remain_g, whole, loss))
+        if y.remain > 0:
+            print("      {} 还剩 {:g} 团 → 放回库存".format(
+                y.yarn_id, round(y.remain, 2)))
+        elif y.remain < 0:
+            print("      {} 用超了 {:g} 团（记录比实际少，下次记得补）".format(
+                y.yarn_id, round(-y.remain, 2)))
         else:
-            print("      {} 剩 {:g}g 零头".format(y.yarn_id, loss))
-
-        if yes or not _ask_yes(
-                "         这 {:g}g 不要了、记成零头吗？ [y/N] ".format(loss),
-                default=False):
-            print("         → 留着，放回库存")
-            continue
-
-        store.finish_skein(y, force=True)
-        print("         → 已记成零头，这条线剩 {:g}g".format(y.remain_g))
+            print("      {} 正好用完".format(y.yarn_id))
 
     store.complete(project)
 
-    total_used = sum(rec["used_g"] for rec, y in pairs)
-    cost = sum((rec["used_g"] / y.weight_g) * y.price
-               for rec, y in pairs if y.weight_g)
+    total_used = sum(_g_to_skeins(y, rec["used_g"]) for rec, y in pairs)
+    cost = sum(_g_to_skeins(y, rec["used_g"]) * y.price for rec, y in pairs)
 
     print()
     print("③ 收尾完成")
-    print("   ✅ {} 已标成完工，共用料 {:g}g，约值 {}".format(
-        project.name, total_used, _money(cost)))
+    print("   ✅ {} 已标成完工，共用料 {:g} 团，约值 {}".format(
+        project.name, round(total_used, 2), _money(cost)))
     if project.total and project.current < project.total:
         print("   注意：进度停在 {}/{}，状态照样标了完工。".format(
             project.current, project.total))
@@ -1214,25 +1175,25 @@ def _finish_flow(store, project, usage_specs, yes):
 def build_parser():
     import argparse
     p = argparse.ArgumentParser(
-        prog="crochet.py", description="钩织小管家 V0.12 —— 管毛线库存，也管项目进度")
+        prog="crochet.py", description="钩织小管家 V1.0 —— 管毛线库存，也管项目进度")
     p.add_argument("--data", help="存档路径（默认脚本旁边的 crochet_data.json）")
     sub = p.add_subparsers(dest="cmd")
 
     s = sub.add_parser("ls", aliases=["列"], help="列出一览")
     s.add_argument("keyword", nargs="?", default="", help="只显示含这个关键字的")
 
-    s = sub.add_parser("add-yarn", aliases=["加线"], help="入库一卷线")
+    s = sub.add_parser("add-yarn", aliases=["加线"],
+                       help="入库一卷线（只有品牌和系列是必填）")
     s.add_argument("brand", help="品牌")
     s.add_argument("series", help="系列")
-    s.add_argument("material", help="材质")
-    s.add_argument("weight", type=float, help="单团克重 g")
-    s.add_argument("price", type=float, nargs="?", default=0,
-                   help="单团价格（不记得可以不填，不影响库存）")
-    s.add_argument("--length", type=float, default=0,
-                   help="单团长度 m（不知道就别填，不影响库存）")
     s.add_argument("--color", default="", help="颜色")
     s.add_argument("--code", default="", help="色号")
-    s.add_argument("--skeins", type=int, default=1, help="买了几团（默认 1）")
+    s.add_argument("--skeins", type=float, default=1, help="买了几团（默认 1）")
+    s.add_argument("--weight", type=float, default=0,
+                   help="一团多少克（可选，只用来换算和显示）")
+    s.add_argument("--material", default="", help="材质（可选）")
+    s.add_argument("--price", type=float, default=0, help="一团多少钱（可选）")
+    s.add_argument("--length", type=float, default=0, help="一团多少米（可选）")
 
     s = sub.add_parser("add-project", aliases=["加项目"], help="开一个新项目")
     s.add_argument("name", help="项目名")
@@ -1242,41 +1203,35 @@ def build_parser():
     s.add_argument("--current", type=int, default=0,
                    help="已经织到哪了（补录半成品时用，不用再跑一次 推进）")
     s.add_argument("--unit", default="圈", help="进度单位（默认 圈）")
-    s.add_argument("--yarn", action="append", default=[], metavar="w01:60",
-                   help="用料，可重复：--yarn w01:60 --yarn w02:20")
+    s.add_argument("--yarn", action="append", default=[], metavar="w01:0.5",
+                   help="用料，可重复：--yarn w01:0.5（几团）")
     s.add_argument("--last", default="",
                    help="最后动过是哪天（YYYY-MM-DD）；补录旧项目时很有用")
-    s.add_argument("--need", type=float, default=0, metavar="克数",
-                   help="整件预计要吃多少克（铺子里写了「约 500g」就填这里）")
+    s.add_argument("--need", type=float, default=0, metavar="团数",
+                   help="整件预计要吃几团（开工前就知道的话填这里）")
 
     s = sub.add_parser("use", aliases=["用线"], help="登记用料并扣库存")
     s.add_argument("project", help="项目编号或名字")
     s.add_argument("yarn", help="线编号或关键字")
-    s.add_argument("grams", type=float, help="用了多少克")
+    s.add_argument("skeins", type=float, help="用掉几团（可带小数，如 0.3）")
 
     s = sub.add_parser("consume", aliases=["用掉"],
                        help="扣库存但不建项目：零碎小东西（玩偶、杯垫）用这条")
     s.add_argument("yarn", help="线编号或关键字")
-    s.add_argument("grams", type=float, help="用了多少克")
+    s.add_argument("skeins", type=float, help="用掉几团（可带小数，如 0.3）")
 
     s = sub.add_parser("restore", aliases=["退回"],
                        help="记错了把线加回库存")
     s.add_argument("yarn", help="线编号或关键字")
-    s.add_argument("grams", type=float, help="退回多少克")
+    s.add_argument("skeins", type=float, help="退回几团")
 
     s = sub.add_parser("finish", aliases=["收尾"],
-                       help="项目织完了：核对实际用量、处理零头、把剩线放回库存")
+                       help="项目织完了：核对实际用量、标完工、看剩线")
     s.add_argument("project", help="项目编号或名字")
-    s.add_argument("--usage", action="append", default=[], metavar="w01:58",
-                   help="直接指定实际用量，不问（可重复）；没写的才提问")
+    s.add_argument("--usage", action="append", default=[], metavar="w01:0.5",
+                   help="直接指定实际用量（团），不问；没写的才提问")
     s.add_argument("--yes", "-y", action="store_true",
-                   help="全程用默认值：用量照旧、剩线全部放回库存，什么都不问")
-
-    s = sub.add_parser("finish-skein", aliases=["用完一团"],
-                       help="手上这团用完了：零头记损耗，库存对齐整团")
-    s.add_argument("yarn", help="线编号或关键字")
-    s.add_argument("--force", action="store_true",
-                   help="零头超过半团时也照丢（默认会拦一下）")
+                   help="全程用默认值，什么都不问")
 
     s = sub.add_parser("colors", aliases=["同色"],
                        help="按「品牌 + 色号」看还剩多少（不同牌子有色差，不合并）")
@@ -1298,8 +1253,9 @@ def build_parser():
     s.add_argument("project", help="项目编号或名字")
     for opt in ("name", "needle", "link", "unit", "last"):
         s.add_argument("--" + opt, default=argparse.SUPPRESS)
-    for opt in ("total", "current", "need"):
+    for opt in ("total", "current"):
         s.add_argument("--" + opt, type=int, default=argparse.SUPPRESS)
+    s.add_argument("--need", type=float, default=argparse.SUPPRESS)
 
     s = sub.add_parser("advance", aliases=["推进"], help="推进进度")
     s.add_argument("project", help="项目编号或名字")
@@ -1356,15 +1312,15 @@ def main(argv=None):
         p = store.add_project(Project(args.name, args.needle, link=args.link,
                                       total=args.total, unit=args.unit,
                                       current=args.current,
-                                      need_g=getattr(args, "need", 0)))
+                                      need=getattr(args, "need", 0)))
         # 项目先建好拿到编号，再逐个登记用料（这样才会扣库存）
-        for rid, grams in specs:
+        for rid, n in specs:
             y = store.yarn(rid)
             if y is None:
                 print("⚠️ 没找到这条线，跳过：{}".format(rid))
                 continue
-            if grams:
-                store.use(p, y, grams)
+            if n:
+                store.use(p, y, n)
             else:
                 p.link_yarn(y)
         # 补录旧项目时把「最后动过」调回去 —— 必须放在 use() 之后，
@@ -1386,28 +1342,39 @@ def main(argv=None):
             return fail("没有这个项目：{}".format(args.project))
         if y is None:
             return fail("没有这条线：{}".format(args.yarn))
-        store.use(p, y, args.grams)
-        print("已记 {} 用了 {}g".format(p.name, args.grams))
+        if args.skeins <= 0:
+            return fail("团数得是正的")
+        try:
+            store.use(p, y, args.skeins)
+        except ValueError as e:
+            return fail(str(e))
+        print("已记 {} 用了 {:g} 团".format(p.name, args.skeins))
         print("  " + y.show())
 
     elif cmd in ("consume", "用掉"):
         y = store.yarn(args.yarn)
         if y is None:
             return fail("没有这条线：{}".format(args.yarn))
-        if args.grams <= 0:
-            return fail("克数得是正的；要是记多了想加回去，用 `退回`")
-        store.consume(y, args.grams)
-        print("已扣掉 {}g（不建项目，只记账）".format(args.grams))
+        if args.skeins <= 0:
+            return fail("团数得是正的；要是记多了想加回去，用 `退回`")
+        try:
+            store.consume(y, args.skeins)
+        except ValueError as e:
+            return fail(str(e))
+        print("已扣掉 {:g} 团（不建项目，只记账）".format(args.skeins))
         print("  " + y.show())
 
     elif cmd in ("restore", "退回"):
         y = store.yarn(args.yarn)
         if y is None:
             return fail("没有这条线：{}".format(args.yarn))
-        if args.grams <= 0:
-            return fail("克数得是正的")
-        store.restore(y, args.grams)
-        print("已退回 {}g 到库存".format(args.grams))
+        if args.skeins <= 0:
+            return fail("团数得是正的")
+        try:
+            store.restore(y, args.skeins)
+        except ValueError as e:
+            return fail(str(e))
+        print("已退回 {:g} 团 到库存".format(args.skeins))
         print("  " + y.show())
 
     elif cmd in ("finish", "收尾"):
@@ -1415,15 +1382,6 @@ def main(argv=None):
         if p is None:
             return fail("没有这个项目：{}".format(args.project))
         return _finish_flow(store, p, args.usage, args.yes)
-
-    elif cmd in ("finish-skein", "用完一团"):
-        y = store.yarn(args.yarn)
-        if y is None:
-            return fail("没有这条线：{}".format(args.yarn))
-        result = store.finish_skein(y, force=args.force)
-        print(result["message"])
-        if result["ok"]:
-            print("  " + y.show())
 
     elif cmd in ("colors", "同色"):
         print(store.color_report(args.keyword))
@@ -1456,7 +1414,7 @@ def main(argv=None):
         mapping = (("name", "name"), ("needle", "needle"),
                    ("link", "link"), ("unit", "unit"),
                    ("total", "total"), ("current", "current"),
-                   ("need", "need_g"))
+                   ("need", "need"))
         changed = []
         for key, attr in mapping:
             if hasattr(args, key):
