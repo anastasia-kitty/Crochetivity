@@ -1,4 +1,4 @@
-# crochet.py —— 钩织小管家 V1.0
+# crochet.py —— 钩织小管家 V1.1
 #
 # V0.1 → V0.2 补上了：
 #   1. 自动存盘   —— 每次改动都写进 crochet_data.json，关掉再开数据还在
@@ -57,6 +57,12 @@
 #   18. 用完一团 删掉  —— 就是 用掉 线 1，少一条命令
 #   19. 加线 变短      —— 只有品牌、系列必填；克重/价格/材质/长度/色号全可选
 #   20. 够不够 用团    —— 需求、缺口、补几团，一律是团，不再绕克数
+#
+# V1.0 → V1.1：
+#   21. 1/4 团阈值    —— 剩不到 1/4 团的自动归「线头」，不进库存合计。
+#                        这种量平时做个小装饰就用掉了，为它单独记一笔是添乱。
+#                        但线头一直记着，攒够 4 块会提醒「够开个小披肩」。
+#                        这条规则的价值在于：你不用再判断「这一小撮要不要记」。
 #
 # 真正的旧版本（V0.1 的 38 行）在 crochet_v0.1.py 里，那才是起点。
 # 上面这些流水账留着，是因为每次为什么改，比改了什么更值得记。
@@ -175,6 +181,11 @@ def _parse_day(text):
     return ""
 
 
+# 少于这个团数的，就当「线头」—— 平时做小装饰用掉的那种，
+# 不值得进库存管理。攒够几块能开个小的，那时候它自己会重新被看见。
+SCRAP_SKEINS = 0.25
+
+
 def _skeins_to_g(yarn, skeins):
     """团数换算成克。没记克重就没法换 —— 明说，不要静默算成 0。"""
     if not yarn.weight_g:
@@ -248,6 +259,16 @@ class Yarn:
         if not self.weight_g:
             return 0.0
         return self.remain * self.weight_g
+
+    @property
+    def is_scrap(self):
+        """不到 1/4 团：当线头看，不进库存合计。"""
+        return 0 < self.remain < SCRAP_SKEINS
+
+    @property
+    def in_stock(self):
+        """还能当「库存」算的（够 1/4 团以上）。"""
+        return self.remain >= SCRAP_SKEINS
 
     @property
     def value(self):
@@ -675,6 +696,8 @@ class Store:
         groups = {}
         order = []
         for y in self.find_yarns():
+            if not y.in_stock:          # 线头不算库存
+                continue
             key = y.color_key()
             if kw and kw not in normalize_color(
                     y.brand + y.series + y.material + y.color + y.color_code):
@@ -802,6 +825,8 @@ class Store:
                     continue
                 if y.remain < 0:
                     stock = "⚠️ 这条线已超用 {:g} 团".format(round(-y.remain, 2))
+                elif y.is_scrap:
+                    stock = "只剩 {:g} 团线头".format(round(y.remain, 2))
                 else:
                     stock = "这条线还剩 {:g} 团".format(round(y.remain, 2))
                 lines.append("   用料：{} ｜ 本项目 {:g} 团 ｜ {}".format(
@@ -839,10 +864,11 @@ class Store:
             return (_squash(y.brand).lower(), _squash(y.series).lower())
 
         # 柜子里每个线种总共还剩几团（同品牌同系列的不同批次能互相替）
+        # 线头（不到 1/4 团）不计入 —— 按你的规矩，那不算库存
         stock = {}
         for z in self.yarns.values():
             k = kind_of(z)
-            stock[k] = stock.get(k, 0.0) + max(z.remain, 0)
+            stock[k] = stock.get(k, 0.0) + (z.remain if z.in_stock else 0)
 
         groups = {}
         order = []
@@ -999,13 +1025,30 @@ class Store:
 
     # —— 一览 ——
 
+    def scraps(self):
+        """线头：还剩下一点、但不到 1/4 团的那些。"""
+        return [y for y in self.find_yarns() if y.is_scrap]
+
+    def scrap_line(self):
+        """线头那一行的说法。攒够 4 块就提醒一句 —— 那够开个小披肩了。"""
+        scraps = self.scraps()
+        if not scraps:
+            return ""
+        total = sum(y.remain for y in scraps)
+        txt = "🧵 线头 {} 块 · 合计 {:g} 团".format(len(scraps), round(total, 2))
+        if len(scraps) >= 4:
+            txt += " —— 够开个小披肩了 🐋"
+        return txt
+
     def stats_text(self):
-        total_sk = sum(y.skeins for y in self.yarns.values())
-        left_sk = sum(max(y.remain, 0) for y in self.yarns.values())
-        value = sum(y.value for y in self.yarns.values())
+        stocked = [y for y in self.yarns.values() if y.in_stock]
+        total_sk = sum(y.skeins for y in stocked)
+        left_sk = sum(y.remain for y in stocked)
+        value = sum(y.value for y in stocked)
         wip = [p for p in self.projects.values() if not p.done]
         colors = len(self.color_groups())
-        no_price = sum(1 for y in self.yarns.values() if not y.price)
+        no_price = sum(1 for y in stocked if not y.price)
+        over = [y for y in self.yarns.values() if y.remain < 0]
 
         value_txt = _money(value)
         if no_price:
@@ -1013,24 +1056,39 @@ class Store:
 
         text = ("📦 藏线 {} 条 / {:g} 团（剩 {:g} 团）/ 价值 {}\n"
                 "🧶 项目 {} 个，在织 {} 个").format(
-                    len(self.yarns), round(total_sk, 2), round(left_sk, 2),
+                    len(stocked), round(total_sk, 2), round(left_sk, 2),
                     value_txt, len(self.projects), len(wip))
+        scrap = self.scrap_line()
+        if scrap:
+            text += "\n" + scrap
+        if over:
+            text += "\n⚠️ {} 条线记成超用了，`改线` 或 `退回` 可以修".format(len(over))
         if colors:
             text += "\n🎨 {} 组颜色/色号（`同色` 看每种还剩多少）".format(colors)
         return text
 
     def list_all(self, keyword=""):
         kw = str(keyword).strip()
-        yarns = self.find_yarns(kw)
+        # 线头（不到 1/4 团）单独成行，不混进库存清单
+        stocked = [y for y in self.find_yarns(kw) if y.in_stock]
+        scraps = [y for y in self.find_yarns(kw) if y.is_scrap]
         projects = sorted(self.projects.values(), key=lambda p: p.project_id)
         if kw:
             projects = [p for p in projects
                         if kw.lower() in (p.name + p.needle).lower()]
 
         lines = ["—— 线 · {} 条{} ——".format(
-            len(yarns), "" if not kw or len(yarns) == len(self.yarns)
+            len(stocked), "" if not kw or len(stocked) == len(self.yarns)
             else "（从 {} 条里筛的）".format(len(self.yarns)))]
-        lines += ["  " + y.show() for y in yarns] or ["  （空）"]
+        lines += ["  " + y.show() for y in stocked] or ["  （空）"]
+
+        if scraps:
+            total = sum(y.remain for y in scraps)
+            lines.append("  🧵 另有 {} 块线头，合计 {:g} 团（不到 1/4 团，不算进库存）".format(
+                len(scraps), round(total, 2)))
+            if len(scraps) >= 4:
+                lines.append("     —— 攒够 4 块了，够开个小披肩 🐋")
+
         lines += ["", "—— 项目 · {} 个{} ——".format(
             len(projects), "" if not kw or len(projects) == len(self.projects)
             else "（从 {} 个里筛的）".format(len(self.projects)))]
@@ -1175,7 +1233,7 @@ def _finish_flow(store, project, usage_specs, yes):
 def build_parser():
     import argparse
     p = argparse.ArgumentParser(
-        prog="crochet.py", description="钩织小管家 V1.0 —— 管毛线库存，也管项目进度")
+        prog="crochet.py", description="钩织小管家 V1.1 —— 管毛线库存，也管项目进度")
     p.add_argument("--data", help="存档路径（默认脚本旁边的 crochet_data.json）")
     sub = p.add_subparsers(dest="cmd")
 
