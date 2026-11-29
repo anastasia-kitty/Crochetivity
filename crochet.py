@@ -1,4 +1,4 @@
-# crochet.py —— 钩织小管家 V1.1
+# crochet.py —— 钩织小管家 V1.2
 #
 # V0.1 → V0.2 补上了：
 #   1. 自动存盘   —— 每次改动都写进 crochet_data.json，关掉再开数据还在
@@ -63,6 +63,13 @@
 #                        这种量平时做个小装饰就用掉了，为它单独记一笔是添乱。
 #                        但线头一直记着，攒够 4 块会提醒「够开个小披肩」。
 #                        这条规则的价值在于：你不用再判断「这一小撮要不要记」。
+#
+# V1.1 → V1.2（修一个真实使用才撞出来的错）：
+#   22. 线种加颜色    —— 「够不够」原先把「品牌 + 系列」当一种线，
+#                        于是同一款雪花纱的松果绿和抹茶绿被合并成一种，
+#                        说「你总共还有 3 团」。可织格子时这两个色根本换不了，
+#                        这个合并是错的。现在改成「品牌 + 系列 + 颜色」。
+#                        隔了 25 天再用起来，才碰见这个场景。
 #
 # 真正的旧版本（V0.1 的 38 行）在 crochet_v0.1.py 里，那才是起点。
 # 上面这些流水账留着，是因为每次为什么改，比改了什么更值得记。
@@ -861,9 +868,13 @@ class Store:
             return head + "\n   还没登记用料，算不了。"
 
         def kind_of(y):
-            return (_squash(y.brand).lower(), _squash(y.series).lower())
+            # 同一「种线」= 品牌 + 系列 + 颜色。
+            # 颜色必须算进去：同牌同系列的松果绿和抹茶绿，织格子时根本不能互相替，
+            # 混成一种会让「够不够」偏乐观（V1.1 的错误，真实使用才撞出来）。
+            return (_squash(y.brand).lower(), _squash(y.series).lower(),
+                    y.color_key()[1])
 
-        # 柜子里每个线种总共还剩几团（同品牌同系列的不同批次能互相替）
+        # 柜子里每种线总共还剩几团（同品牌同系列同色的不同批次能互相替）
         # 线头（不到 1/4 团）不计入 —— 按你的规矩，那不算库存
         stock = {}
         for z in self.yarns.values():
@@ -878,8 +889,8 @@ class Store:
                 continue
             k = kind_of(y)
             if k not in groups:
-                groups[k] = {"label": "{}·{}".format(y.brand, y.series),
-                             "used": 0.0}
+                groups[k] = {"label": "{}·{} {}".format(
+                    y.brand, y.series, y.color_label()), "used": 0.0}
                 order.append(k)
             groups[k]["used"] += _g_to_skeins(y, rec["used_g"])
 
@@ -1233,7 +1244,7 @@ def _finish_flow(store, project, usage_specs, yes):
 def build_parser():
     import argparse
     p = argparse.ArgumentParser(
-        prog="crochet.py", description="钩织小管家 V1.1 —— 管毛线库存，也管项目进度")
+        prog="crochet.py", description="钩织小管家 V1.2 —— 管毛线库存，也管项目进度")
     p.add_argument("--data", help="存档路径（默认脚本旁边的 crochet_data.json）")
     sub = p.add_subparsers(dest="cmd")
 
