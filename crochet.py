@@ -1494,7 +1494,8 @@ def _finish_flow(store, project, usage_specs, yes):
 def build_parser():
     import argparse
     p = argparse.ArgumentParser(
-        prog="crochet.py", description="钩织小管家 V1.4 —— 管毛线库存，也管项目进度")
+        prog="crochet.py",
+        description="Crochetivity · 奇织妙想 —— 管毛线库存，也管项目进度")
     p.add_argument("--data", help="存档路径（默认脚本旁边的 crochet_data.json）")
     sub = p.add_subparsers(dest="cmd")
 
@@ -1877,9 +1878,34 @@ def main(argv=None):
             print("   下一段：{}（{}）· {}".format(nxt.name, nxt.mode, nxt.where()))
 
     else:
-        parser.print_help()
+        # 不带参数就跑到这里。以前直接甩一大段 argparse 帮助，
+        # 对不熟命令行的人等于「一堆看不懂的英文」—— 这里换成人话。
+        print("🧶 Crochetivity · 奇织妙想")
+        print()
+        print("这是命令行工具：`py crochet.py` 后面要跟一个「动作」。")
+        print("（刚才那一大段不是报错，是命令清单。）")
+        print()
+        print("最常用的四条，直接复制就能跑：")
+        print()
+        print("  py crochet.py 列")
+        print("      看全部库存和项目")
+        print()
+        print("  py crochet.py 接着织")
+        print("      在织的、晾了多久、从哪一针接着起")
+        print()
+        print("  py crochet.py 用掉 秋霭 0.5")
+        print("      用掉半团线（0.5 就是半团，0.3 就是三成）")
+        print()
+        print("  py crochet.py 记进度 绿色格子背心 主体 9 0")
+        print("      记到第 9 圈第 0 针")
+        print()
+        print("你现在的情况：")
         print()
         print(store.stats_text())
+        print()
+        print("─────────────────────────────────────────")
+        print("全部命令：py crochet.py --help")
+        print("每条命令怎么用：py crochet.py <命令> --help")
         return 0
     return 0
 
