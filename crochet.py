@@ -1,4 +1,4 @@
-# crochet.py —— 钩织小管家 V1.3
+# crochet.py —— 钩织小管家 V1.4
 #
 # V0.1 → V0.2 补上了：
 #   1. 自动存盘   —— 每次改动都写进 crochet_data.json，关掉再开数据还在
@@ -77,6 +77,15 @@
 #                        「接着织」里提醒你。现在可以放着，不催也不说谎。
 #                        搁置的项目不进「接着织」，但 `列` 里还看得到，
 #                        `复工` 能捡回来，进度和用料一点不丢。
+#
+# V1.3 → V1.4：
+#   24. 分段          —— 一件背心是「底边 → 主体 → 领口袖口」一段段织的，
+#                        每段织法不同、用线不同。原来只有一个项目级百分比，
+#                        断续织的人下次回来还是不知道该起几针。
+#                        现在每段有自己的：织法（圈织数圈 / 片织数行）、
+#                        用料、以及「第几圈第几针」的停点，还能打勾。
+#                        `接着织` 直接把当前那段和停点摆出来。
+#                        围巾这类一路重复的，不分段、照旧用 推进 记大概进度。
 #
 # 真正的旧版本（V0.1 的 38 行）在 crochet_v0.1.py 里，那才是起点。
 # 上面这些流水账留着，是因为每次为什么改，比改了什么更值得记。
@@ -377,6 +386,64 @@ class Yarn:
         )
 
 
+class Part:
+    """项目里的一段：有自己单独的织法、用料和停下来的位置。
+
+    为什么需要它：一件背心是「底边花纹 → 主体 → 领口袖口」这样一段段织下来的，
+    断续织的人下次回来最想知道的是「上一段停在第几圈第几针」，而不是一个
+    没有意义的百分比。
+
+    织法决定单位：圈织数「圈」，片织数「行」。
+    """
+
+    MODES = ("圈织", "片织")
+
+    def __init__(self, name, mode="圈织", yarns=None, round_no=0, stitch=0,
+                 done=False):
+        self.name = _squash(name)
+        self.mode = mode if mode in self.MODES else "圈织"
+        self.yarns = list(yarns or [])   # 这段用的线：[yarn_id, ...]
+        self.round_no = int(round_no)    # 做到第几圈/行
+        self.stitch = int(stitch)        # 这一圈/行做到第几针
+        self.done = bool(done)
+
+    @property
+    def unit(self):
+        return "圈" if self.mode == "圈织" else "行"
+
+    @property
+    def started(self):
+        return self.done or self.round_no > 0 or self.stitch > 0
+
+    def where(self):
+        """「第 9 圈 第 0 针」这种说法 —— 下次从这儿接。"""
+        if self.done:
+            return "已完成"
+        if not self.started:
+            return "还没开始"
+        return "第 {} {} 第 {} 针".format(self.round_no, self.unit, self.stitch)
+
+    def mark(self, round_no, stitch=0):
+        """记到第几圈/行、第几针。传 0 就是清零（记错了拿它退回去）。"""
+        if round_no <= 0:
+            self.round_no = 0
+            self.stitch = 0
+            return
+        self.round_no = int(round_no)
+        self.stitch = max(0, int(stitch))
+
+    def to_dict(self):
+        return {"name": self.name, "mode": self.mode, "yarns": list(self.yarns),
+                "round_no": self.round_no, "stitch": self.stitch,
+                "done": self.done}
+
+    @classmethod
+    def from_dict(cls, d):
+        return cls(name=d.get("name", ""), mode=d.get("mode", "圈织"),
+                   yarns=d.get("yarns", []), round_no=d.get("round_no", 0),
+                   stitch=d.get("stitch", 0), done=d.get("done", False))
+
+
 class Project:
     """一个钩织项目。前 7 个参数保持 V0.1 的顺序。
 
@@ -385,7 +452,8 @@ class Project:
     """
 
     def __init__(self, name, needle, yarns=None, link="", current=0, total=0,
-                 unit="圈", project_id="", status="在织", updated="", need=0):
+                 unit="圈", project_id="", status="在织", updated="", need=0,
+                 parts=None):
         self.name = name
         self.needle = needle        # 针号（自由文本，查的时候会自动归一）
         self.yarns = []             # 用料：[{"yarn_id": ..., "used_g": ...}]
@@ -394,10 +462,15 @@ class Project:
         self.total = total          # 总进度
         self.unit = unit            # 圈 / 行
         self.project_id = project_id
-        self.status = status        # 在织 / 完工
+        self.status = status        # 在织 / 完工 / 搁置
         self.updated = updated      # 最后一次动过的时刻（ISO 字符串，可为空）
         self.need = need            # 整件预计要吃几团（0 = 没指定，按进度反推）
+        self.parts = []             # 分段：[Part, ...]，可以没有
         self._pending = []          # 还没入库的 Yarn 对象，Store.add_project 时补登记
+
+        for item in (parts or []):
+            self.parts.append(item if isinstance(item, Part)
+                              else Part.from_dict(item))
 
         for item in (yarns or []):
             self.link_yarn(item)
@@ -454,6 +527,61 @@ class Project:
         """
         return self.status == "搁置"
 
+    # —— 分段 ——
+
+    def find_part(self, ref):
+        """按名字、序号（1 起）或名字里的几个字找一段。"""
+        ref = str(ref).strip()
+        if not ref:
+            return None
+        if ref.isdigit():
+            i = int(ref) - 1
+            if 0 <= i < len(self.parts):
+                return self.parts[i]
+        for part in self.parts:
+            if part.name == ref:
+                return part
+        for part in self.parts:
+            if ref in part.name:
+                return part
+        return None
+
+    def current_part(self):
+        """第一个还没做完的段 —— 下次该接着织的就是它。"""
+        for part in self.parts:
+            if not part.done:
+                return part
+        return None
+
+    @property
+    def done_parts(self):
+        return sum(1 for p in self.parts if p.done)
+
+    def part_yarn_text(self, part, store):
+        """某一段的用料说法。"""
+        if not part.yarns:
+            return "（未登记）"
+        if store is None:
+            return "、".join(part.yarns)
+        out = []
+        for rid in part.yarns:
+            y = store.yarns.get(rid)
+            out.append(y.short() if y else "（已删除 {}）".format(rid))
+        return "、".join(out)
+
+    def part_line(self, part, idx, store=None):
+        """一段的单行说明：状态 + 序号 + 名字 + 织法 + 用料 + 停在哪。"""
+        if part.done:
+            icon = "✅"
+        elif part is self.current_part():
+            icon = "▶️"
+        else:
+            icon = "⬜"
+        head = "{} {}. {}（{}）".format(icon, idx, part.name, part.mode)
+        if part.started and not part.done:
+            head += " · 做到 " + part.where()
+        return "{} · {}".format(head, self.part_yarn_text(part, store))
+
     def show(self, store=None):
         """store 传进来才能把 yarn_id 翻译成「品牌·系列 颜色」。"""
         if not self.yarns:
@@ -471,11 +599,21 @@ class Project:
                 parts.append(label)
             yarn_txt = "、".join(parts)
 
+        mark = " ✅" if self.done else (" ⏸" if self.shelved else "")
+
+        if self.parts:
+            lines = ["🧶 {}{}｜针 {}｜{} 个部分，完成 {} 个".format(
+                self.name, mark, self.needle, len(self.parts), self.done_parts)]
+            for i, part in enumerate(self.parts, 1):
+                lines.append("   " + self.part_line(part, i, store))
+            lines.append("   用料：{}".format(yarn_txt))
+            lines.append("   图解：{}".format(self.link or "（没存）"))
+            return "\n".join(lines)
+
         prog = "{}/{}{}".format(self.current, self.total, self.unit)
         if self.total:
             prog += "（{:.0f}%）".format(self.percent)
 
-        mark = " ✅" if self.done else (" ⏸" if self.shelved else "")
         return "🧶 {}{}｜针 {}｜进度 {}\n   用料：{}\n   图解：{}".format(
             self.name, mark, self.needle, prog,
             yarn_txt, self.link or "（没存）")
@@ -486,6 +624,7 @@ class Project:
             "yarns": [dict(r) for r in self.yarns], "link": self.link,
             "current": self.current, "total": self.total, "unit": self.unit,
             "status": self.status, "updated": self.updated, "need": self.need,
+            "parts": [p.to_dict() for p in self.parts],
         }
 
     @classmethod
@@ -498,7 +637,8 @@ class Project:
                 link=d.get("link", ""), current=d.get("current", 0),
                 total=d.get("total", 0), unit=d.get("unit", "圈"),
                 project_id=d.get("project_id", ""), status=d.get("status", "在织"),
-                updated=d.get("updated", ""), need=need)
+                updated=d.get("updated", ""), need=need,
+                parts=d.get("parts", []))
         for rec in d.get("yarns", []):
             p.yarns.append({"yarn_id": rec.get("yarn_id", ""),
                             "used_g": rec.get("used_g", 0)})
@@ -728,6 +868,46 @@ class Store:
         self.save()
         return p
 
+    # —— 分段 ——
+
+    def add_part(self, project, part):
+        """给项目加一段。名字重复就直接报错，免得下次 `记进度` 分不清。"""
+        p = project if isinstance(project, Project) else self.project(project)
+        if p is None:
+            raise KeyError("没有这个项目：{}".format(project))
+        if p.find_part(part.name) is not None:
+            raise ValueError("这个项目已经有一段叫「{}」了".format(part.name))
+        p.parts.append(part)
+        p.touch()
+        self.save()
+        return part
+
+    def mark_part(self, project, ref, round_no, stitch=0):
+        """记下某一段做到第几圈/行、第几针。"""
+        p = project if isinstance(project, Project) else self.project(project)
+        if p is None:
+            raise KeyError("没有这个项目：{}".format(project))
+        part = p.find_part(ref)
+        if part is None:
+            raise KeyError("这个项目里没有「{}」这一段".format(ref))
+        part.mark(round_no, stitch)
+        p.touch()
+        self.save()
+        return part
+
+    def complete_part(self, project, ref):
+        """把某一段打勾。下一段自动成为「正在做」。"""
+        p = project if isinstance(project, Project) else self.project(project)
+        if p is None:
+            raise KeyError("没有这个项目：{}".format(project))
+        part = p.find_part(ref)
+        if part is None:
+            raise KeyError("这个项目里没有「{}」这一段".format(ref))
+        part.done = True
+        p.touch()
+        self.save()
+        return part
+
     # —— 同色系汇总：同一个颜色还剩多少 ——
 
     def color_groups(self, keyword=""):
@@ -857,13 +1037,36 @@ class Store:
         for p in wip:
             lines = ["", "🧶 {} · {}".format(p.name, _gap_text(p.idle_days(now)))]
 
-            prog = "{}/{}{}".format(p.current, p.total, p.unit)
-            if p.total:
-                prog += "（{:.0f}%）".format(p.percent)
-            lines.append("   针 {} ｜ 进度 {}".format(p.needle, prog))
+            if p.parts:
+                cur = p.current_part()
+                lines.append("   针 {} ｜ {} 个部分，完成 {} 个".format(
+                    p.needle, len(p.parts), p.done_parts))
+                if cur is not None:
+                    lines.append("   ▶️ 正在：{}（{}）· {}".format(
+                        cur.name, cur.mode, cur.where()))
+                    lines.append("      用料：{}".format(
+                        p.part_yarn_text(cur, self)))
+                    rest = [x for x in p.parts if x is not cur]
+                    if rest:
+                        lines.append("   其余：" + " · ".join(
+                            "{} {}".format("✅" if x.done else "⬜", x.name)
+                            for x in rest))
+                else:
+                    lines.append("   ✅ {} 个部分全做完了，可以 `收尾` 了".format(
+                        len(p.parts)))
+            else:
+                prog = "{}/{}{}".format(p.current, p.total, p.unit)
+                if p.total:
+                    prog += "（{:.0f}%）".format(p.percent)
+                lines.append("   针 {} ｜ 进度 {}".format(p.needle, prog))
 
             if p.link:
                 lines.append("   图解：{}".format(p.link))
+
+            # 分段的项目，用料已经写在每段里了，不必再列一遍项目级的
+            if p.parts:
+                blocks.append("\n".join(lines))
+                continue
 
             if not p.yarns:
                 lines.append("   用料：（未登记）")
@@ -1291,7 +1494,7 @@ def _finish_flow(store, project, usage_specs, yes):
 def build_parser():
     import argparse
     p = argparse.ArgumentParser(
-        prog="crochet.py", description="钩织小管家 V1.3 —— 管毛线库存，也管项目进度")
+        prog="crochet.py", description="钩织小管家 V1.4 —— 管毛线库存，也管项目进度")
     p.add_argument("--data", help="存档路径（默认脚本旁边的 crochet_data.json）")
     sub = p.add_subparsers(dest="cmd")
 
@@ -1398,6 +1601,28 @@ def build_parser():
     s = sub.add_parser("unshelve", aliases=["复工"],
                        help="把搁置的项目拿回来，重新算在织")
     s.add_argument("project", help="项目编号或名字")
+
+    s = sub.add_parser("add-part", aliases=["加部分"],
+                       help="给项目加一段：单独记织法、用料、做到哪")
+    s.add_argument("project", help="项目编号或名字")
+    s.add_argument("name", help="这段叫什么，如 底边花纹 / 主体 / 领口袖口")
+    s.add_argument("--mode", choices=["圈织", "片织"], default="圈织",
+                   help="圈织数圈，片织数行（默认圈织）")
+    s.add_argument("--yarn", action="append", default=[], metavar="w03",
+                   help="这段用的线，可重复")
+
+    s = sub.add_parser("mark", aliases=["记进度"],
+                       help="记下某一段做到第几圈/行、第几针")
+    s.add_argument("project", help="项目编号或名字")
+    s.add_argument("part", help="段名或序号（1 起）")
+    s.add_argument("round_no", type=int, help="做到第几圈/行")
+    s.add_argument("stitch", type=int, nargs="?", default=0,
+                   help="这一圈/行做到第几针（默认 0，表示刚开这一圈）")
+
+    s = sub.add_parser("done-part", aliases=["完成部分"],
+                       help="把某一段打勾，下一段自动成为「正在做」")
+    s.add_argument("project", help="项目编号或名字")
+    s.add_argument("part", help="段名或序号（1 起）")
 
     # --data 也挂到每个子命令上，这样写在命令前后都行。
     # default=SUPPRESS 是关键：子命令没写 --data 时不去覆盖前面那个值。
@@ -1604,6 +1829,52 @@ def main(argv=None):
         store.unshelve(p)
         print("▶️ {} 重新算在织了。".format(p.name))
         print(p.show(store))
+
+    elif cmd in ("add-part", "加部分"):
+        p = store.project(args.project)
+        if p is None:
+            return fail("没有这个项目：{}".format(args.project))
+        ids = []
+        for ref in args.yarn:
+            y = store.yarn(ref)
+            if y is None:
+                return fail("没有这条线：{}".format(ref))
+            ids.append(y.yarn_id)
+        try:
+            part = store.add_part(p, Part(args.name, args.mode, ids))
+        except ValueError as e:
+            return fail(str(e))
+        print("已加：{}（{}）".format(part.name, part.mode))
+        print(p.show(store))
+
+    elif cmd in ("mark", "记进度"):
+        p = store.project(args.project)
+        if p is None:
+            return fail("没有这个项目：{}".format(args.project))
+        if not p.parts:
+            return fail("「{}」还没分段 —— 先用 `加部分 {} 名字` 加一段"
+                        .format(p.name, p.project_id))
+        try:
+            part = store.mark_part(p, args.part, args.round_no, args.stitch)
+        except KeyError as e:
+            return fail(str(e))
+        print("✏️ {} · {} 记到 {}".format(p.name, part.name, part.where()))
+        print("   下次从这儿接。")
+
+    elif cmd in ("done-part", "完成部分"):
+        p = store.project(args.project)
+        if p is None:
+            return fail("没有这个项目：{}".format(args.project))
+        try:
+            part = store.complete_part(p, args.part)
+        except KeyError as e:
+            return fail(str(e))
+        print("✅ {} · {} 完成".format(p.name, part.name))
+        nxt = p.current_part()
+        if nxt is None:
+            print("   全部部分都做完了 🎉")
+        else:
+            print("   下一段：{}（{}）· {}".format(nxt.name, nxt.mode, nxt.where()))
 
     else:
         parser.print_help()
