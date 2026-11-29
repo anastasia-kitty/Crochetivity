@@ -1,4 +1,4 @@
-# crochet.py —— 钩织小管家 V1.2
+# crochet.py —— 钩织小管家 V1.3
 #
 # V0.1 → V0.2 补上了：
 #   1. 自动存盘   —— 每次改动都写进 crochet_data.json，关掉再开数据还在
@@ -70,6 +70,13 @@
 #                        说「你总共还有 3 团」。可织格子时这两个色根本换不了，
 #                        这个合并是错的。现在改成「品牌 + 系列 + 颜色」。
 #                        隔了 25 天再用起来，才碰见这个场景。
+#
+# V1.2 → V1.3：
+#   23. 搁置 / 复工    —— 织不动了的项目，原来只有「完工」和「一直在织」两个
+#                        烂选择：标完工是说谎（没做完），留着又天天在
+#                        「接着织」里提醒你。现在可以放着，不催也不说谎。
+#                        搁置的项目不进「接着织」，但 `列` 里还看得到，
+#                        `复工` 能捡回来，进度和用料一点不丢。
 #
 # 真正的旧版本（V0.1 的 38 行）在 crochet_v0.1.py 里，那才是起点。
 # 上面这些流水账留着，是因为每次为什么改，比改了什么更值得记。
@@ -438,6 +445,15 @@ class Project:
     def done(self):
         return self.status == "完工"
 
+    @property
+    def shelved(self):
+        """搁置：织不动了、不打算接着弄，但也不想删掉它。
+
+        和「完工」不一样 —— 完工是真的做完了，搁置是没做完但不做了。
+        混在一起会让记录说谎，所以它俩必须分开。
+        """
+        return self.status == "搁置"
+
     def show(self, store=None):
         """store 传进来才能把 yarn_id 翻译成「品牌·系列 颜色」。"""
         if not self.yarns:
@@ -459,8 +475,9 @@ class Project:
         if self.total:
             prog += "（{:.0f}%）".format(self.percent)
 
+        mark = " ✅" if self.done else (" ⏸" if self.shelved else "")
         return "🧶 {}{}｜针 {}｜进度 {}\n   用料：{}\n   图解：{}".format(
-            self.name, " ✅" if self.done else "", self.needle, prog,
+            self.name, mark, self.needle, prog,
             yarn_txt, self.link or "（没存）")
 
     def to_dict(self):
@@ -692,6 +709,25 @@ class Store:
         self.save()
         return p
 
+    def shelve(self, project):
+        """搁置：不打算接着织了。不改进度，也不标完工 —— 那是两回事。"""
+        p = project if isinstance(project, Project) else self.project(project)
+        if p is None:
+            raise KeyError("没有这个项目：{}".format(project))
+        p.status = "搁置"
+        self.save()
+        return p
+
+    def unshelve(self, project):
+        """从搁置里拿回来，重新算在织。"""
+        p = project if isinstance(project, Project) else self.project(project)
+        if p is None:
+            raise KeyError("没有这个项目：{}".format(project))
+        p.status = "在织"
+        p.touch()
+        self.save()
+        return p
+
     # —— 同色系汇总：同一个颜色还剩多少 ——
 
     def color_groups(self, keyword=""):
@@ -795,10 +831,17 @@ class Store:
 
     def resume_report(self):
         """最该被想起来的排最前面：晾得越久越靠前。"""
-        wip = [p for p in self.projects.values() if not p.done]
+        # 只列「在织」的 —— 搁置的不该天天来烦你，那正是搁置的意义
+        wip = [p for p in self.projects.values() if p.status == "在织"]
         if not wip:
+            shelved = [p for p in self.projects.values() if p.shelved]
             if self.projects:
-                return "没有在织中的项目了，都完工了 🎉"
+                txt = "没有在织中的项目了"
+                if shelved:
+                    txt += "（{} 个搁置中，`列` 里能看到）".format(len(shelved))
+                else:
+                    txt += "，都完工了 🎉"
+                return txt
             return "还没有项目。用 `加项目` 开一个？"
 
         now = datetime.now()
@@ -847,7 +890,7 @@ class Store:
     def enough_report(self, project=None):
         """project 为空时，把所有在织的项目都算一遍。"""
         if project is None or project == "":
-            wip = [p for p in self.projects.values() if not p.done]
+            wip = [p for p in self.projects.values() if p.status == "在织"]
             if not wip:
                 return "没有在织中的项目，没什么可算的。"
             return "\n\n".join(self._enough_one(p) for p in wip)
@@ -1056,7 +1099,8 @@ class Store:
         total_sk = sum(y.skeins for y in stocked)
         left_sk = sum(y.remain for y in stocked)
         value = sum(y.value for y in stocked)
-        wip = [p for p in self.projects.values() if not p.done]
+        wip = [p for p in self.projects.values() if p.status == "在织"]
+        shelved = [p for p in self.projects.values() if p.shelved]
         colors = len(self.color_groups())
         no_price = sum(1 for y in stocked if not y.price)
         over = [y for y in self.yarns.values() if y.remain < 0]
@@ -1065,10 +1109,13 @@ class Store:
         if no_price:
             value_txt += "（{} 条线没填价格，没算进来）".format(no_price)
 
-        text = ("📦 藏线 {} 条 / {:g} 团（剩 {:g} 团）/ 价值 {}\n"
-                "🧶 项目 {} 个，在织 {} 个").format(
-                    len(stocked), round(total_sk, 2), round(left_sk, 2),
-                    value_txt, len(self.projects), len(wip))
+        proj_txt = "🧶 项目 {} 个，在织 {} 个".format(len(self.projects), len(wip))
+        if shelved:
+            proj_txt += "，搁置 {} 个".format(len(shelved))
+
+        text = ("📦 藏线 {} 条 / {:g} 团（剩 {:g} 团）/ 价值 {}\n{}").format(
+            len(stocked), round(total_sk, 2), round(left_sk, 2),
+            value_txt, proj_txt)
         scrap = self.scrap_line()
         if scrap:
             text += "\n" + scrap
@@ -1244,7 +1291,7 @@ def _finish_flow(store, project, usage_specs, yes):
 def build_parser():
     import argparse
     p = argparse.ArgumentParser(
-        prog="crochet.py", description="钩织小管家 V1.2 —— 管毛线库存，也管项目进度")
+        prog="crochet.py", description="钩织小管家 V1.3 —— 管毛线库存，也管项目进度")
     p.add_argument("--data", help="存档路径（默认脚本旁边的 crochet_data.json）")
     sub = p.add_subparsers(dest="cmd")
 
@@ -1343,6 +1390,14 @@ def build_parser():
                        help="按已用和进度外推：这条线撑不撑得到完工")
     s.add_argument("project", nargs="?", default="",
                    help="项目编号或名字；不写就把在织的都算一遍")
+
+    s = sub.add_parser("shelve", aliases=["搁置"],
+                       help="织不动了：先放起来，不再出现在「接着织」里")
+    s.add_argument("project", help="项目编号或名字")
+
+    s = sub.add_parser("unshelve", aliases=["复工"],
+                       help="把搁置的项目拿回来，重新算在织")
+    s.add_argument("project", help="项目编号或名字")
 
     # --data 也挂到每个子命令上，这样写在命令前后都行。
     # default=SUPPRESS 是关键：子命令没写 --data 时不去覆盖前面那个值。
@@ -1533,6 +1588,22 @@ def main(argv=None):
 
     elif cmd in ("enough", "够不够"):
         print(store.enough_report(args.project))
+
+    elif cmd in ("shelve", "搁置"):
+        p = store.project(args.project)
+        if p is None:
+            return fail("没有这个项目：{}".format(args.project))
+        store.shelve(p)
+        print("⏸ {} 已搁置 —— 它会从「接着织」里消失，`列` 里还能看到。".format(p.name))
+        print("   哪天想捡回来：`py crochet.py 复工 {}`".format(p.project_id))
+
+    elif cmd in ("unshelve", "复工"):
+        p = store.project(args.project)
+        if p is None:
+            return fail("没有这个项目：{}".format(args.project))
+        store.unshelve(p)
+        print("▶️ {} 重新算在织了。".format(p.name))
+        print(p.show(store))
 
     else:
         parser.print_help()
