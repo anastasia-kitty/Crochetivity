@@ -8,6 +8,7 @@
 """
 
 import tkinter as tk
+from pathlib import Path
 from tkinter import ttk, messagebox
 
 from crochet import Store, Yarn, Project, Part
@@ -217,7 +218,8 @@ class App(tk.Tk):
         ttk.Button(bar, text="＋ 加项目", command=self.act_add_project).pack(side="left", padx=(0, 8))
         ttk.Button(bar, text="用掉线", command=self.act_consume).pack(side="left", padx=(0, 8))
         ttk.Button(bar, text="记进度", command=self.act_mark).pack(side="left", padx=(0, 8))
-        ttk.Button(bar, text="完成一段", command=self.act_done_part).pack(side="left")
+        ttk.Button(bar, text="完成一段", command=self.act_done_part).pack(side="left", padx=(0, 8))
+        ttk.Button(bar, text="导入计数", command=self.act_import_count).pack(side="left")
         ttk.Button(bar, text="刷新", command=self.refresh).pack(side="right")
 
         ttk.Label(root,
@@ -552,6 +554,130 @@ class App(tk.Tk):
             messagebox.showerror("不行", str(e))
             return
         self.refresh()
+
+    # —— 从计数器导入 ——
+
+    def act_import_count(self):
+        """读同目录下钩织计数器留下的 quanshu.txt，记进项目进度。
+
+        只读那个文件，不写它 —— 它是别人程序的东西。
+        """
+        qpath = Path(__file__).resolve().parent / "quanshu.txt"
+        if not qpath.exists():
+            messagebox.showinfo("没找到计数器文件", _safe(
+                "没找到 quanshu.txt。\n\n"
+                "它应该和本程序在同一个文件夹：\n{}\n\n"
+                "先在这个文件夹里跑一次「钩织计数器.py」，"
+                "按几下 y，它就会生成这个文件。".format(qpath.parent)))
+            return
+
+        try:
+            n = int(qpath.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError) as e:
+            messagebox.showerror("读不了计数器文件",
+                                 _safe("{}\n\n{}".format(qpath, e)))
+            return
+
+        if n <= 0:
+            messagebox.showinfo("计数器是 0",
+                                _safe("计数器上还是 0，先去织两圈吧 🐋"))
+            return
+
+        # 跟上次导入的数一样，多半是忘了回计数器按 r 重置
+        if str(self.store.meta.get("last_count")) == str(n):
+            if not messagebox.askyesno("好像导入过", _safe(
+                    "计数器上还是 {}，跟上次导入的一样。\n\n"
+                    "是不是忘了回计数器按 r 重置？\n\n"
+                    "确定要再记一次吗？".format(n))):
+                return
+
+        wip = [p for p in self.store.projects.values()
+               if p.status == "在织" and p.parts]
+        if not wip:
+            messagebox.showinfo("没有能导入的项目", _safe(
+                "导入要写进某个项目的「某一段」，\n"
+                "但现在没有「在织」且已经分过段的项目。\n\n"
+                "先在窗口里给项目加部分吧。"))
+            return
+
+        cur = self._current_project()
+        if cur is not None and cur in wip:
+            p = cur
+        else:
+            data = self._ask("导入计数", [
+                ("project", "记到哪个项目", "choice", wip[0].name,
+                 [x.name for x in wip]),
+            ], "只列「在织」且已经分过段的项目。")
+            if not data:
+                return
+            p = next((x for x in wip if x.name == data["project"]), wip[0])
+
+        curpart = p.current_part() or p.parts[0]
+        fields = [
+            ("part", "哪一段", "choice", curpart.name,
+             [x.name for x in p.parts]),
+            ("mode", "这 {} 圈是".format(n), "choice", "接着上次织的",
+             ["接着上次织的", "总共织到第 {} 圈".format(n)]),
+        ]
+
+        note = "计数器上是 {} 圈，「{}」现在记在{}。".format(
+            n, curpart.name, curpart.where())
+
+        yarn_fields = []
+        for rec in p.yarns:
+            y = self.store.yarns.get(rec["yarn_id"])
+            if y is not None and y.weight_g:
+                yarn_fields.append(y)
+        for y in yarn_fields:
+            fields.append(("rem_" + y.yarn_id,
+                           "{} 还剩（团）".format(y.short()),
+                           "float", round(max(y.remain, 0), 2), None))
+        if yarn_fields:
+            note += "\n\n顺手核一下库存：看一眼那团线，不对就改。不改就按原样。"
+
+        data = self._ask("导入计数 · {}".format(p.name), fields, note)
+        if not data:
+            return
+
+        part = p.find_part(data["part"])
+        if part is None:
+            messagebox.showerror("不行", "找不到这一段")
+            return
+
+        new_no = part.round_no + n if data["mode"].startswith("接着") else n
+        try:
+            self.store.mark_part(p, part.name, new_no, 0)
+        except (KeyError, ValueError) as e:
+            messagebox.showerror("不行", str(e))
+            return
+
+        changed = []
+        for y in yarn_fields:
+            key = "rem_" + y.yarn_id
+            if key not in data:
+                continue
+            before = round(max(y.remain, 0), 2)
+            try:
+                self.store.set_remaining(y, data[key])
+            except ValueError as e:
+                messagebox.showwarning("库存没改", str(e))
+                continue
+            after = round(max(y.remain, 0), 2)
+            if abs(after - before) > 1e-9:
+                changed.append("{}：{:g} → {:g} 团".format(y.short(), before, after))
+
+        self.store.meta["last_count"] = n
+        self.store.save()
+
+        self.selected = ("project", p.project_id)
+        self.nb.select(0)
+        self.refresh()
+
+        msg = "{} · {} 记到 {}".format(p.name, part.name, part.where())
+        if changed:
+            msg += "\n\n库存已更新：\n" + "\n".join(changed)
+        msg += "\n\n（记得回计数器按 r 归零，不然下次会重复加）"
+        messagebox.showinfo("记上了", _safe(msg))
 
 
 if __name__ == "__main__":

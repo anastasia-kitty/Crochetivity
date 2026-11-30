@@ -1,4 +1,4 @@
-# crochet.py —— 钩织小管家 V1.5
+# crochet.py —— 钩织小管家 V1.6
 #
 # V0.1 → V0.2 补上了：
 #   1. 自动存盘   —— 每次改动都写进 crochet_data.json，关掉再开数据还在
@@ -95,6 +95,15 @@
 #                        一起搜，可按时间正序倒序。界面上的放大镜就是它。
 #                        踩过的坑：Tk 8.6 只认 BMP，🧶 🐋 这类四字节字符
 #                        塞进控件会抛 TclError，所以界面层统一过滤了一遍。
+#
+# V1.5 → V1.6：
+#   27. 导入计数      —— 窗口版加「导入计数」：读同目录下钩针计数器留下的
+#                        quanshu.txt，把圈数记进项目某一段，并顺手让你核一下
+#                        库存还剩几团。只读那个文件，不写它。
+#                        为什么核「还剩多少」而不是「用了多少」：剩下多少
+#                        看一眼就知道，而且一次就能把之前记歪的账拉回来。
+#   28. Store.meta    —— 存一点杂项，比如「上次从计数器导入了多少」，
+#                        用来拦住重复导入（忘了按 r 归零时）。
 #
 # 真正的旧版本（V0.1 的 38 行）在 crochet_v0.1.py 里，那才是起点。
 # 上面这些流水账留着，是因为每次为什么改，比改了什么更值得记。
@@ -662,6 +671,7 @@ class Store:
         self.yarns = {}       # yarn_id -> Yarn
         self.projects = {}    # project_id -> Project
         self._seq = {"w": 0, "p": 0}
+        self.meta = {}        # 杂项记录，比如「上次从计数器导入了多少」
         self.load()
 
     # —— 存盘 ——
@@ -694,12 +704,14 @@ class Store:
         seq = raw.get("seq", {})
         self._seq["w"] = max(int(seq.get("w", 0)), len(self.yarns))
         self._seq["p"] = max(int(seq.get("p", 0)), len(self.projects))
+        self.meta = raw.get("meta", {}) or {}
         return True
 
     def save(self):
         data = {
             "version": 2,
             "seq": self._seq,
+            "meta": self.meta,
             "yarns": [y.to_dict() for y in self.yarns.values()],
             "projects": [p.to_dict() for p in self.projects.values()],
         }
@@ -948,6 +960,22 @@ class Store:
         p.touch()
         self.save()
         return part
+
+    def set_remaining(self, yarn, remain_skeins):
+        """直接把库存设成「还剩几团」，不管之前记的是什么。
+
+        用「还剩多少」而不是「用掉多少」来核对，是因为剩下多少看得见，
+        用掉多少得靠回忆 —— 而且这样一次就能把之前记歪的账拉回来。
+        """
+        y = yarn if isinstance(yarn, Yarn) else self.yarn(yarn)
+        if y is None:
+            raise KeyError("没有这条线：{}".format(yarn))
+        if not y.weight_g:
+            raise ValueError("「{}」没记一团多少克，没法按团核库存".format(y.short()))
+        remain = max(0.0, float(remain_skeins))
+        y.used_g = (y.skeins - remain) * y.weight_g
+        self.save()
+        return y
 
     # —— 同色系汇总：同一个颜色还剩多少 ——
 
@@ -1536,7 +1564,7 @@ def build_parser():
     import argparse
     p = argparse.ArgumentParser(
         prog="crochet.py",
-        description="Crochetivity · 奇织妙想 V1.5 —— 管毛线库存，也管项目进度")
+        description="Crochetivity · 奇织妙想 V1.6 —— 管毛线库存，也管项目进度")
     p.add_argument("--data", help="存档路径（默认脚本旁边的 crochet_data.json）")
     sub = p.add_subparsers(dest="cmd")
 
