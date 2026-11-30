@@ -226,6 +226,9 @@ class App(tk.Tk):
         ])
         self.nb.add(self.yarn_wrap, text="毛线")
 
+        self.proj_tree.bind("<Double-1>", lambda e: self._edit_project())
+        self.yarn_tree.bind("<Double-1>", lambda e: self._edit_yarn())
+
         right = ttk.Frame(body)
         right.pack(side="left", fill="both", expand=True, padx=(14, 0))
         self.detail = tk.Text(right, wrap="word", font=("Microsoft YaHei UI", 10),
@@ -234,6 +237,10 @@ class App(tk.Tk):
         self.detail.pack(fill="both", expand=True)
 
         # —— 底栏按钮 ——
+        ttk.Label(root,
+                  text="点一行看详情 · 双击一行改它 · 要加新的，用下面按钮",
+                  style="Muted.TLabel").pack(anchor="w", pady=(10, 4))
+
         bar = ttk.Frame(root)
         bar.pack(fill="x", pady=(12, 0))
         ttk.Button(bar, text="＋ 加线", command=self.act_add_yarn).pack(side="left", padx=(0, 8))
@@ -359,6 +366,63 @@ class App(tk.Tk):
         dlg = Form(self, title, fields, note)
         self.wait_window(dlg)
         return dlg.result
+
+    # —— 双击改已有的 ——
+
+    def _edit_yarn(self):
+        y = self._current_yarn()
+        if y is None:
+            return
+        data = self._ask("改线 · {}".format(y.short()), [
+            ("brand", "品牌", "text", y.brand, None),
+            ("series", "系列", "text", y.series, None),
+            ("color", "颜色", "text", y.color, None),
+            ("code", "色号", "text", y.color_code, None),
+            ("skeins", "买了几团", "float", y.skeins, None),
+            ("weight", "一团多少克", "float", y.weight_g, None),
+            ("price", "一团多少钱", "float", y.price, None),
+        ], "改完点保存。团数改成 0 就等于从库存里清掉。")
+        if not data:
+            return
+        if not data["brand"] or not data["series"]:
+            messagebox.showwarning("还差一点", "品牌和系列不能空")
+            return
+        y.brand = data["brand"]
+        y.series = data["series"]
+        y.color = data["color"]
+        y.color_code = data["code"]
+        y.skeins = data["skeins"]
+        y.weight_g = data["weight"]
+        y.price = data["price"]
+        self.store.save()
+        self.refresh()
+
+    def _edit_project(self):
+        p = self._current_project()
+        if p is None:
+            return
+        data = self._ask("改项目 · {}".format(p.name), [
+            ("name", "项目名", "text", p.name, None),
+            ("needle", "针号", "text", p.needle, None),
+            ("link", "图解/链接", "text", p.link, None),
+            ("total", "总进度", "int", p.total, None),
+            ("unit", "进度单位", "text", p.unit, None),
+            ("need", "预计用几团", "float", p.need, None),
+        ], "状态用「搁置」「复工」按钮改。")
+        if not data:
+            return
+        if not data["name"] or not data["needle"]:
+            messagebox.showwarning("还差一点", "项目名和针号不能空")
+            return
+        p.name = data["name"]
+        p.needle = data["needle"]
+        p.link = data["link"]
+        p.total = data["total"]
+        p.unit = data["unit"] or p.unit
+        p.need = data["need"]
+        p.touch()
+        self.store.save()
+        self.refresh()
 
     def act_add_yarn(self):
         data = self._ask("加一卷线", [
