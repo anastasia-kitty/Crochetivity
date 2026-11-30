@@ -14,12 +14,35 @@ from tkinter import ttk, messagebox
 from crochet import Store, Yarn, Project, Part
 
 # —— 配色 ——
-BG = "#faf7f2"        # 米白
-CARD = "#ffffff"
-INK = "#33302c"
-MUTED = "#8a8279"
-ACCENT = "#7a9e7e"    # 苔绿
-ACCENT_DK = "#5f8263"
+# 一套主题 = 六个颜色。换主题就是换这六个值，界面会整体改用它们。
+# 都是低饱和的浅色，看着不扎眼；深浅搭配保证文字读得清。
+THEMES = {
+    "米黄": {                      # 现在这个：暖米白 + 苔绿
+        "bg": "#faf7f2", "card": "#ffffff",
+        "ink": "#33302c", "muted": "#8a8279",
+        "accent": "#7a9e7e", "accent_dk": "#5f8263",
+        "hdr": "#e9e3d9",
+    },
+    "浅蓝": {
+        "bg": "#f2f7fb", "card": "#ffffff",
+        "ink": "#2c343a", "muted": "#7d8992",
+        "accent": "#7ba3c0", "accent_dk": "#5d88a8",
+        "hdr": "#dde8f1",
+    },
+    "浅粉": {
+        "bg": "#fdf5f6", "card": "#ffffff",
+        "ink": "#3a2f31", "muted": "#8f7d80",
+        "accent": "#d0a0ac", "accent_dk": "#b57b8a",
+        "hdr": "#f4e3e6",
+    },
+    "浅绿": {
+        "bg": "#f2f9f3", "card": "#ffffff",
+        "ink": "#2f3831", "muted": "#7d8a80",
+        "accent": "#74a87e", "accent_dk": "#568a63",
+        "hdr": "#dcebdf",
+    },
+}
+DEFAULT_THEME = "米黄"
 
 # 表格第一行那个「＋ 加一个新的」用这个 iid 占位
 NEW_ROW = "__new__"
@@ -64,7 +87,8 @@ class Form(tk.Toplevel):
     def __init__(self, master, title, fields, note=""):
         super().__init__(master)
         self.title(title)
-        self.configure(bg=BG)
+        self.t = getattr(master, "t", THEMES[DEFAULT_THEME])
+        self.configure(bg=self.t["bg"])
         self.resizable(False, False)
         self.result = None
         self.vars = {}
@@ -87,7 +111,7 @@ class Form(tk.Toplevel):
             row += 1
 
         if note:
-            ttk.Label(frm, text=note, foreground=MUTED,
+            ttk.Label(frm, text=note, foreground=self.t["muted"],
                       wraplength=340, justify="left").grid(
                 row=row, column=0, columnspan=2, sticky="w", pady=(8, 0))
             row += 1
@@ -132,7 +156,17 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Crochetivity · 奇织妙想")
-        self.configure(bg=BG)
+
+        self.store = Store()
+        self.selected = None          # ("project"|"yarn", id)
+        self._adding = False          # 防止点「＋」那行时重入弹两次
+
+        # 主题：存在存档里，下次打开还是这个
+        saved = self.store.meta.get("theme")
+        self.theme_name = saved if saved in THEMES else DEFAULT_THEME
+        self.t = THEMES[self.theme_name]
+        self.configure(bg=self.t["bg"])
+
         # 摆到屏幕中间偏上，别跑到屏幕外面去
         self.update_idletasks()
         w, h = 1020, 660
@@ -143,10 +177,6 @@ class App(tk.Tk):
         self.geometry("{}x{}+{}+{}".format(w, h, max(0, (sw - w) // 2), 60))
         self.minsize(820, 520)
 
-        self.store = Store()
-        self.selected = None          # ("project"|"yarn", id)
-        self._adding = False          # 防止点「＋」那行时重入弹两次
-
         self._style()
         self._build()
         self.refresh()
@@ -154,31 +184,64 @@ class App(tk.Tk):
     # —— 外观 ——
 
     def _style(self):
+        t = self.t
         s = ttk.Style(self)
         try:
             s.theme_use("clam")
         except tk.TclError:
             pass
-        s.configure(".", background=BG, foreground=INK, font=("Microsoft YaHei UI", 10))
-        s.configure("TFrame", background=BG)
-        s.configure("TLabel", background=BG, foreground=INK)
-        s.configure("Muted.TLabel", foreground=MUTED)
+        s.configure(".", background=t["bg"], foreground=t["ink"],
+                    font=("Microsoft YaHei UI", 10))
+        s.configure("TFrame", background=t["bg"])
+        s.configure("TLabel", background=t["bg"], foreground=t["ink"])
+        s.configure("Muted.TLabel", foreground=t["muted"])
         s.configure("Title.TLabel", font=("Microsoft YaHei UI", 15, "bold"))
         s.configure("TButton", padding=(12, 6))
-        s.configure("Accent.TButton", background=ACCENT, foreground="white")
-        s.map("Accent.TButton", background=[("active", ACCENT_DK)])
-        s.configure("TNotebook", background=BG, borderwidth=0)
+        s.configure("Accent.TButton", background=t["accent"], foreground="white")
+        s.map("Accent.TButton", background=[("active", t["accent_dk"])])
+        s.configure("TNotebook", background=t["bg"], borderwidth=0)
         s.configure("TNotebook.Tab", padding=(18, 8), font=("Microsoft YaHei UI", 10),
-                    background="#e9e3d9", foreground=MUTED)
+                    background=t["hdr"], foreground=t["muted"])
         s.map("TNotebook.Tab",
-              background=[("selected", CARD)],
-              foreground=[("selected", INK)])
-        s.configure("Treeview", rowheight=30, fieldbackground=CARD,
-                    background=CARD, borderwidth=0)
+              background=[("selected", t["card"])],
+              foreground=[("selected", t["ink"])],
+              # 光靠底色区分不够 —— clam 主题里选中和未选中太像，
+              # 再让选中的字加粗、页签高一点，一眼就能看出在哪个页
+              font=[("selected", ("Microsoft YaHei UI", 10, "bold"))],
+              padding=[("selected", (18, 10)), ("", (18, 7))])
+        s.configure("Treeview", rowheight=30, fieldbackground=t["card"],
+                    background=t["card"], borderwidth=0)
         s.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"),
-                    foreground=MUTED)
-        s.map("Treeview", background=[("selected", ACCENT)],
+                    foreground=t["muted"])
+        s.map("Treeview", background=[("selected", t["accent"])],
               foreground=[("selected", "white")])
+
+    def _swatch_edge(self, name):
+        """当前主题那个色块用深色描边，一眼看得出选的是哪个。"""
+        return self.t["ink"] if name == self.theme_name else self.t["bg"]
+
+    def set_theme(self, name):
+        """换主题。ttk 的样式改完会自动重画，但直接设过颜色的控件要手动跟着换。"""
+        if name not in THEMES:
+            return
+        self.theme_name = name
+        self.t = THEMES[name]
+        self.configure(bg=self.t["bg"])
+        self._style()
+
+        if hasattr(self, "detail"):
+            self.detail.configure(bg=self.t["card"], fg=self.t["ink"])
+        for tree in (getattr(self, "proj_tree", None),
+                     getattr(self, "yarn_tree", None)):
+            if tree is not None:
+                tree.tag_configure("new", foreground=self.t["accent_dk"])
+        if hasattr(self, "theme_box"):
+            self.theme_box.configure(bg=self.t["bg"])
+        for n, sw in getattr(self, "_swatches", {}).items():
+            sw.configure(highlightbackground=self._swatch_edge(n))
+
+        self.store.meta["theme"] = name
+        self.store.save()
 
     def _build(self):
         root = ttk.Frame(self, padding=16)
@@ -189,6 +252,21 @@ class App(tk.Tk):
         top.pack(fill="x", pady=(0, 12))
 
         ttk.Label(top, text="奇织妙想", style="Title.TLabel").pack(side="left")
+
+        # 主题色：四个小色块，点一下就换整套配色
+        self._swatches = {}
+        theme_box = tk.Frame(top, bg=self.t["bg"])
+        theme_box.pack(side="left", padx=(18, 0))
+        for name, pal in THEMES.items():
+            sw = tk.Frame(theme_box, width=16, height=16,
+                          bg=pal["accent"], cursor="hand2",
+                          highlightthickness=2,
+                          highlightbackground=self._swatch_edge(name))
+            sw.pack(side="left", padx=2)
+            sw.pack_propagate(False)
+            sw.bind("<Button-1>", lambda e, n=name: self.set_theme(n))
+            self._swatches[name] = sw
+        self.theme_box = theme_box
 
         self.sort_var = tk.StringVar(value=self.SORTS[0][0])
         sort_box = ttk.Combobox(top, textvariable=self.sort_var, state="readonly",
@@ -256,7 +334,8 @@ class App(tk.Tk):
         right.pack(side="left", fill="both", expand=True, padx=(14, 0))
         self.detail = tk.Text(right, wrap="word", font=("Microsoft YaHei UI", 10),
                               width=40, height=10,
-                              bg=CARD, fg=INK, relief="flat", padx=16, pady=14,
+                              bg=self.t["card"], fg=self.t["ink"], relief="flat",
+                              padx=16, pady=14,
                               spacing1=2, spacing3=4, highlightthickness=0)
         self.detail.pack(fill="both", expand=True)
 
@@ -273,7 +352,7 @@ class App(tk.Tk):
         tree.configure(yscrollcommand=sb.set)
         tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
-        tree.tag_configure("new", foreground=ACCENT_DK)
+        tree.tag_configure("new", foreground=self.t["accent_dk"])
         tree.bind("<<TreeviewSelect>>", lambda e: self._on_select())
         return wrap, tree
 
