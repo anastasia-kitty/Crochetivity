@@ -20,6 +20,9 @@ MUTED = "#8a8279"
 ACCENT = "#7a9e7e"    # 苔绿
 ACCENT_DK = "#5f8263"
 
+# 表格第一行那个「＋ 加一个新的」用这个 iid 占位
+NEW_ROW = "__new__"
+
 # Tk 8.6 只认 BMP（U+0000–U+FFFF）。crochet.py 的输出里带 🧶 🐋 这类
 # 四字节 emoji，直接塞进控件会抛 TclError。所以界面这一层统一过滤一遍。
 _EMOJI_FALLBACK = {
@@ -141,6 +144,7 @@ class App(tk.Tk):
 
         self.store = Store()
         self.selected = None          # ("project"|"yarn", id)
+        self._adding = False          # 防止点「＋」那行时重入弹两次
 
         self._style()
         self._build()
@@ -203,9 +207,26 @@ class App(tk.Tk):
         ttk.Label(root, text="随便搜：项目名 · 针号 · 品牌 · 颜色 · 分段名",
                   style="Muted.TLabel").pack(anchor="w", pady=(0, 8))
 
+        # —— 底栏按钮 ——
+        # 必须先把底栏 pack 到 bottom，再让 body 去 expand。
+        # 反过来的话，Text 控件默认要 80x24 字符的位置，会把底栏挤成 0 高
+        # —— 按钮就整个不见了（踩过，用户以为「没有加项目的按钮」）。
+        bar = ttk.Frame(root)
+        bar.pack(side="bottom", fill="x", pady=(10, 0))
+        ttk.Button(bar, text="＋ 加线", command=self.act_add_yarn).pack(side="left", padx=(0, 8))
+        ttk.Button(bar, text="＋ 加项目", command=self.act_add_project).pack(side="left", padx=(0, 8))
+        ttk.Button(bar, text="用掉线", command=self.act_consume).pack(side="left", padx=(0, 8))
+        ttk.Button(bar, text="记进度", command=self.act_mark).pack(side="left", padx=(0, 8))
+        ttk.Button(bar, text="完成一段", command=self.act_done_part).pack(side="left")
+        ttk.Button(bar, text="刷新", command=self.refresh).pack(side="right")
+
+        ttk.Label(root,
+                  text="点一行看详情 · 双击一行改它 · 或者点表格最上面那行「＋ 加新的」",
+                  style="Muted.TLabel").pack(side="bottom", anchor="w", pady=(8, 0))
+
         # —— 主体：左列表 右详情 ——
         body = ttk.Frame(root)
-        body.pack(fill="both", expand=True)
+        body.pack(side="top", fill="both", expand=True)
 
         self.nb = ttk.Notebook(body)
         self.nb.pack(side="left", fill="both", expand=False)
@@ -232,23 +253,10 @@ class App(tk.Tk):
         right = ttk.Frame(body)
         right.pack(side="left", fill="both", expand=True, padx=(14, 0))
         self.detail = tk.Text(right, wrap="word", font=("Microsoft YaHei UI", 10),
+                              width=40, height=10,
                               bg=CARD, fg=INK, relief="flat", padx=16, pady=14,
                               spacing1=2, spacing3=4, highlightthickness=0)
         self.detail.pack(fill="both", expand=True)
-
-        # —— 底栏按钮 ——
-        ttk.Label(root,
-                  text="点一行看详情 · 双击一行改它 · 要加新的，用下面按钮",
-                  style="Muted.TLabel").pack(anchor="w", pady=(10, 4))
-
-        bar = ttk.Frame(root)
-        bar.pack(fill="x", pady=(12, 0))
-        ttk.Button(bar, text="＋ 加线", command=self.act_add_yarn).pack(side="left", padx=(0, 8))
-        ttk.Button(bar, text="＋ 加项目", command=self.act_add_project).pack(side="left", padx=(0, 8))
-        ttk.Button(bar, text="用掉线", command=self.act_consume).pack(side="left", padx=(0, 8))
-        ttk.Button(bar, text="记进度", command=self.act_mark).pack(side="left", padx=(0, 8))
-        ttk.Button(bar, text="完成一段", command=self.act_done_part).pack(side="left")
-        ttk.Button(bar, text="刷新", command=self.refresh).pack(side="right")
 
     def _make_tree(self, parent, columns):
         # 注意：这里不能 pack —— notebook 的页要被 nb.add() 接管，
@@ -263,6 +271,7 @@ class App(tk.Tk):
         tree.configure(yscrollcommand=sb.set)
         tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        tree.tag_configure("new", foreground=ACCENT_DK)
         tree.bind("<<TreeviewSelect>>", lambda e: self._on_select())
         return wrap, tree
 
@@ -281,10 +290,15 @@ class App(tk.Tk):
             messagebox.showerror("读取出错", str(e))
             return
 
-        for tree, items, make in (
-                (self.proj_tree, found["projects"], self._proj_row),
-                (self.yarn_tree, found["yarns"], self._yarn_row)):
+        kw_active = bool(self.kw_var.get().strip())
+        for tree, items, make, add_label in (
+                (self.proj_tree, found["projects"], self._proj_row, "＋ 加一个新项目"),
+                (self.yarn_tree, found["yarns"], self._yarn_row, "＋ 加一卷新线")):
             tree.delete(*tree.get_children())
+            # 表格第一行就是「加新的」—— 搜索的时候先不显示，免得干扰结果
+            if not kw_active:
+                vals = [add_label] + [""] * (len(tree["columns"]) - 1)
+                tree.insert("", "end", iid=NEW_ROW, values=vals, tags=("new",))
             for obj in items:
                 rid = obj.project_id if hasattr(obj, "project_id") else obj.yarn_id
                 tree.insert("", "end", iid=rid, values=make(obj))
@@ -324,9 +338,25 @@ class App(tk.Tk):
         sel = tree.selection()
         if not sel:
             return
+        if sel[0] == NEW_ROW:
+            self._on_new_row(tree)
+            return
         kind = "project" if tree is self.proj_tree else "yarn"
         self.selected = (kind, sel[0])
         self._render_detail(kind, sel[0])
+
+    def _on_new_row(self, tree):
+        """点「＋ 加一个新的」那一行 —— 直接开表单。"""
+        if self._adding:
+            return
+        self._adding = True
+        try:
+            if tree is self.proj_tree:
+                self.act_add_project()
+            else:
+                self.act_add_yarn()
+        finally:
+            self._adding = False
 
     def _render_detail(self, kind, rid):
         self.detail.configure(state="normal")
