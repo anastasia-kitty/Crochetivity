@@ -1,4 +1,4 @@
-# crochet.py —— 钩织小管家 V1.4
+# crochet.py —— 钩织小管家 V1.5
 #
 # V0.1 → V0.2 补上了：
 #   1. 自动存盘   —— 每次改动都写进 crochet_data.json，关掉再开数据还在
@@ -86,6 +86,15 @@
 #                        用料、以及「第几圈第几针」的停点，还能打勾。
 #                        `接着织` 直接把当前那段和停点摆出来。
 #                        围巾这类一路重复的，不分段、照旧用 推进 记大概进度。
+#
+# V1.4 → V1.5：
+#   25. 窗口版        —— crochet_gui.py 套了一层 Tkinter 界面，双击
+#                        「奇织妙想.bat」就开，不用敲命令。逻辑全在这里，
+#                        界面那层只管画，两边共用一个 crochet_data.json。
+#   26. 全库搜索      —— Store.search()：项目名/针号/品牌/颜色/材质/分段名
+#                        一起搜，可按时间正序倒序。界面上的放大镜就是它。
+#                        踩过的坑：Tk 8.6 只认 BMP，🧶 🐋 这类四字节字符
+#                        塞进控件会抛 TclError，所以界面层统一过滤了一遍。
 #
 # 真正的旧版本（V0.1 的 38 行）在 crochet_v0.1.py 里，那才是起点。
 # 上面这些流水账留着，是因为每次为什么改，比改了什么更值得记。
@@ -774,6 +783,38 @@ class Store:
             if kw in hay:
                 out.append(y)
         return sorted(out, key=lambda y: y.yarn_id)
+
+    def search(self, keyword="", order="recent"):
+        """全库搜：项目名、针号、图解、分段名、品牌、系列、颜色、材质、色号。
+
+        order: recent（最近动过在前）/ oldest（最早在前）/ name（按名字）
+        界面上的放大镜就走这里。
+        """
+        kw = str(keyword).strip().lower()
+
+        projects = []
+        for p in self.projects.values():
+            hay = " ".join([p.name, p.needle, p.link,
+                            p.status, " ".join(x.name for x in p.parts)])
+            if not kw or kw in hay.lower():
+                projects.append(p)
+
+        yarns = []
+        for y in self.yarns.values():
+            hay = " ".join([y.yarn_id, y.brand, y.series, y.material,
+                            y.color, y.color_code])
+            if not kw or kw in hay.lower():
+                yarns.append(y)
+
+        if order == "name":
+            projects.sort(key=lambda p: p.name)
+        elif order == "oldest":
+            projects.sort(key=lambda p: (p.updated or "0000", p.name))
+        else:                                   # recent
+            projects.sort(key=lambda p: (p.updated or "0000", p.name),
+                          reverse=True)
+        yarns.sort(key=lambda y: y.yarn_id)
+        return {"projects": projects, "yarns": yarns}
 
     # —— 库存扣减：对外都以「团」为单位 ——
 
@@ -1495,7 +1536,7 @@ def build_parser():
     import argparse
     p = argparse.ArgumentParser(
         prog="crochet.py",
-        description="Crochetivity · 奇织妙想 —— 管毛线库存，也管项目进度")
+        description="Crochetivity · 奇织妙想 V1.5 —— 管毛线库存，也管项目进度")
     p.add_argument("--data", help="存档路径（默认脚本旁边的 crochet_data.json）")
     sub = p.add_subparsers(dest="cmd")
 

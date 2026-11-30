@@ -1,0 +1,464 @@
+# -*- coding: utf-8 -*-
+"""crochet_gui.py —— Crochetivity · 奇织妙想（桌面窗口）
+
+只是给 crochet.py 里的 Store 套一层界面。
+库存、项目、分段、搜索、够不够 —— 所有逻辑都在 crochet.py 里，这里不重复写。
+
+用法：双击这个文件，或者命令行 py crochet_gui.py
+"""
+
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+from crochet import Store, Yarn, Project, Part
+
+# —— 配色 ——
+BG = "#faf7f2"        # 米白
+CARD = "#ffffff"
+INK = "#33302c"
+MUTED = "#8a8279"
+ACCENT = "#7a9e7e"    # 苔绿
+ACCENT_DK = "#5f8263"
+
+# Tk 8.6 只认 BMP（U+0000–U+FFFF）。crochet.py 的输出里带 🧶 🐋 这类
+# 四字节 emoji，直接塞进控件会抛 TclError。所以界面这一层统一过滤一遍。
+_EMOJI_FALLBACK = {
+    "\U0001F9F6": "◎",   # 🧶
+    "\U0001F40B": "",    # 🐋
+    "\U0001F50D": "",    # 🔍
+    "\U0001F3A8": "",    # 🎨
+    "\U0001F4E6": "",    # 📦
+    "\U0001F9F5": "",    # 🧵
+    "\U0001F342": "",    # 🍂
+    "\uFE0F": "",        # 变体选择符，有的字体渲染成豆腐块
+    "\u2705": "✓",       # ✅
+    "\u23F8": "‖",       # ⏸
+    "\u2B1C": "□",       # ⬜
+}
+
+
+def _safe(text):
+    """把 Tk 放不下的字符换成等价的 BMP 字符，其余原样保留。"""
+    if not text:
+        return ""
+    out = []
+    for ch in str(text):
+        if ord(ch) <= 0xFFFF:
+            out.append(ch)
+        else:
+            out.append(_EMOJI_FALLBACK.get(ch, ""))
+    return "".join(out)
+
+
+class Form(tk.Toplevel):
+    """通用表单对话框：给一组字段，返回填好的 dict；取消返回 None。
+
+    字段写法：(key, 标签, 类型, 默认值, 可选项)
+    类型：text / float / int / choice
+    """
+
+    def __init__(self, master, title, fields, note=""):
+        super().__init__(master)
+        self.title(title)
+        self.configure(bg=BG)
+        self.resizable(False, False)
+        self.result = None
+        self.vars = {}
+
+        frm = ttk.Frame(self, padding=16)
+        frm.pack(fill="both", expand=True)
+
+        row = 0
+        for key, label, kind, default, choices in fields:
+            ttk.Label(frm, text=label).grid(
+                row=row, column=0, sticky="w", pady=5, padx=(0, 12))
+            var = tk.StringVar(value=str(default))
+            self.vars[key] = (var, kind)
+            if kind == "choice":
+                w = ttk.Combobox(frm, textvariable=var, values=choices,
+                                 state="readonly", width=26)
+            else:
+                w = ttk.Entry(frm, textvariable=var, width=28)
+            w.grid(row=row, column=1, sticky="we", pady=5)
+            row += 1
+
+        if note:
+            ttk.Label(frm, text=note, foreground=MUTED,
+                      wraplength=340, justify="left").grid(
+                row=row, column=0, columnspan=2, sticky="w", pady=(8, 0))
+            row += 1
+
+        bar = ttk.Frame(frm)
+        bar.grid(row=row, column=0, columnspan=2, sticky="e", pady=(14, 0))
+        ttk.Button(bar, text="取消", command=self.destroy).pack(
+            side="right", padx=(8, 0))
+        ttk.Button(bar, text="保存", command=self._ok).pack(side="right")
+
+        self.bind("<Return>", lambda e: self._ok())
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.transient(master)
+        self.grab_set()
+        self.focus_force()
+
+    def _ok(self):
+        out = {}
+        for key, (var, kind) in self.vars.items():
+            raw = var.get().strip()
+            if kind in ("float", "int"):
+                if raw == "":
+                    out[key] = 0
+                    continue
+                try:
+                    out[key] = float(raw) if kind == "float" else int(float(raw))
+                except ValueError:
+                    messagebox.showerror(
+                        "填错了", "这一栏要填数字：{}".format(raw), parent=self)
+                    return
+            else:
+                out[key] = raw
+        self.result = out
+        self.destroy()
+
+
+class App(tk.Tk):
+    SORTS = (("最近动过在前", "recent"),
+             ("最早动过在前", "oldest"),
+             ("按名字", "name"))
+
+    def __init__(self):
+        super().__init__()
+        self.title("Crochetivity · 奇织妙想")
+        self.configure(bg=BG)
+        # 摆到屏幕中间偏上，别跑到屏幕外面去
+        self.update_idletasks()
+        w, h = 1020, 660
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        w = min(w, sw - 40)
+        h = min(h, sh - 80)
+        self.geometry("{}x{}+{}+{}".format(w, h, max(0, (sw - w) // 2), 60))
+        self.minsize(820, 520)
+
+        self.store = Store()
+        self.selected = None          # ("project"|"yarn", id)
+
+        self._style()
+        self._build()
+        self.refresh()
+
+    # —— 外观 ——
+
+    def _style(self):
+        s = ttk.Style(self)
+        try:
+            s.theme_use("clam")
+        except tk.TclError:
+            pass
+        s.configure(".", background=BG, foreground=INK, font=("Microsoft YaHei UI", 10))
+        s.configure("TFrame", background=BG)
+        s.configure("TLabel", background=BG, foreground=INK)
+        s.configure("Muted.TLabel", foreground=MUTED)
+        s.configure("Title.TLabel", font=("Microsoft YaHei UI", 15, "bold"))
+        s.configure("TButton", padding=(12, 6))
+        s.configure("Accent.TButton", background=ACCENT, foreground="white")
+        s.map("Accent.TButton", background=[("active", ACCENT_DK)])
+        s.configure("TNotebook", background=BG, borderwidth=0)
+        s.configure("TNotebook.Tab", padding=(18, 8), font=("Microsoft YaHei UI", 10),
+                    background="#e9e3d9", foreground=MUTED)
+        s.map("TNotebook.Tab",
+              background=[("selected", CARD)],
+              foreground=[("selected", INK)])
+        s.configure("Treeview", rowheight=30, fieldbackground=CARD,
+                    background=CARD, borderwidth=0)
+        s.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"),
+                    foreground=MUTED)
+        s.map("Treeview", background=[("selected", ACCENT)],
+              foreground=[("selected", "white")])
+
+    def _build(self):
+        root = ttk.Frame(self, padding=16)
+        root.pack(fill="both", expand=True)
+
+        # —— 顶栏：标题 + 搜索 + 排序 ——
+        top = ttk.Frame(root)
+        top.pack(fill="x", pady=(0, 12))
+
+        ttk.Label(top, text="奇织妙想", style="Title.TLabel").pack(side="left")
+
+        self.sort_var = tk.StringVar(value=self.SORTS[0][0])
+        sort_box = ttk.Combobox(top, textvariable=self.sort_var, state="readonly",
+                                width=14, values=[x[0] for x in self.SORTS])
+        sort_box.pack(side="right", padx=(8, 0))
+        sort_box.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+
+        search_box = ttk.Frame(top)
+        search_box.pack(side="right", fill="x", expand=True, padx=(24, 0))
+        ttk.Label(search_box, text="搜").pack(side="left", padx=(0, 6))
+        self.kw_var = tk.StringVar()
+        entry = ttk.Entry(search_box, textvariable=self.kw_var)
+        entry.pack(side="left", fill="x", expand=True)
+        entry.bind("<KeyRelease>", lambda e: self.refresh())
+        self.search_entry = entry
+
+        ttk.Label(root, text="随便搜：项目名 · 针号 · 品牌 · 颜色 · 分段名",
+                  style="Muted.TLabel").pack(anchor="w", pady=(0, 8))
+
+        # —— 主体：左列表 右详情 ——
+        body = ttk.Frame(root)
+        body.pack(fill="both", expand=True)
+
+        self.nb = ttk.Notebook(body)
+        self.nb.pack(side="left", fill="both", expand=False)
+        self.nb.bind("<<NotebookTabChanged>>", lambda e: self._on_tab())
+
+        self.proj_wrap, self.proj_tree = self._make_tree(self.nb, [
+            ("name", "项目", 210),
+            ("status", "状态", 70),
+            ("needle", "针", 80),
+            ("idle", "晾了", 80),
+        ])
+        self.nb.add(self.proj_wrap, text="项目")
+
+        self.yarn_wrap, self.yarn_tree = self._make_tree(self.nb, [
+            ("name", "线", 190),
+            ("color", "颜色", 110),
+            ("stock", "剩", 80),
+        ])
+        self.nb.add(self.yarn_wrap, text="毛线")
+
+        right = ttk.Frame(body)
+        right.pack(side="left", fill="both", expand=True, padx=(14, 0))
+        self.detail = tk.Text(right, wrap="word", font=("Microsoft YaHei UI", 10),
+                              bg=CARD, fg=INK, relief="flat", padx=16, pady=14,
+                              spacing1=2, spacing3=4, highlightthickness=0)
+        self.detail.pack(fill="both", expand=True)
+
+        # —— 底栏按钮 ——
+        bar = ttk.Frame(root)
+        bar.pack(fill="x", pady=(12, 0))
+        ttk.Button(bar, text="＋ 加线", command=self.act_add_yarn).pack(side="left", padx=(0, 8))
+        ttk.Button(bar, text="＋ 加项目", command=self.act_add_project).pack(side="left", padx=(0, 8))
+        ttk.Button(bar, text="用掉线", command=self.act_consume).pack(side="left", padx=(0, 8))
+        ttk.Button(bar, text="记进度", command=self.act_mark).pack(side="left", padx=(0, 8))
+        ttk.Button(bar, text="完成一段", command=self.act_done_part).pack(side="left")
+        ttk.Button(bar, text="刷新", command=self.refresh).pack(side="right")
+
+    def _make_tree(self, parent, columns):
+        # 注意：这里不能 pack —— notebook 的页要被 nb.add() 接管，
+        # 自己 pack 进去会和另一个页叠在一起（踩过一次）。
+        wrap = ttk.Frame(parent)
+        tree = ttk.Treeview(wrap, columns=[c[0] for c in columns],
+                            show="headings", selectmode="browse", height=18)
+        for key, title, width in columns:
+            tree.heading(key, text=title)
+            tree.column(key, width=width, anchor="w")
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        tree.bind("<<TreeviewSelect>>", lambda e: self._on_select())
+        return wrap, tree
+
+    # —— 刷新 ——
+
+    def _order(self):
+        for label, key in self.SORTS:
+            if label == self.sort_var.get():
+                return key
+        return "recent"
+
+    def refresh(self):
+        try:
+            found = self.store.search(self.kw_var.get(), self._order())
+        except Exception as e:                     # 不让界面因为数据问题崩掉
+            messagebox.showerror("读取出错", str(e))
+            return
+
+        for tree, items, make in (
+                (self.proj_tree, found["projects"], self._proj_row),
+                (self.yarn_tree, found["yarns"], self._yarn_row)):
+            tree.delete(*tree.get_children())
+            for obj in items:
+                rid = obj.project_id if hasattr(obj, "project_id") else obj.yarn_id
+                tree.insert("", "end", iid=rid, values=make(obj))
+
+        if self.selected:
+            kind, rid = self.selected
+            tree = self.proj_tree if kind == "project" else self.yarn_tree
+            if tree.exists(rid):
+                tree.selection_set(rid)
+                self._render_detail(kind, rid)
+                return
+        self._render_detail(None, None)
+
+    def _proj_row(self, p):
+        if p.done:
+            status = "✓ 完工"
+        elif p.shelved:
+            status = "‖ 搁置"
+        else:
+            status = "在织"
+        days = p.idle_days()
+        idle = "" if days is None else ("今天" if days == 0 else "{} 天".format(days))
+        return (p.name, status, p.needle, idle)
+
+    def _yarn_row(self, y):
+        return ("{}·{}".format(y.brand, y.series), y.color_label(),
+                "{:g} 团".format(round(y.remain, 2)))
+
+    # —— 详情 ——
+
+    def _on_tab(self):
+        self.selected = None
+        self.refresh()
+
+    def _on_select(self):
+        tree = self.proj_tree if self.nb.index("current") == 0 else self.yarn_tree
+        sel = tree.selection()
+        if not sel:
+            return
+        kind = "project" if tree is self.proj_tree else "yarn"
+        self.selected = (kind, sel[0])
+        self._render_detail(kind, sel[0])
+
+    def _render_detail(self, kind, rid):
+        self.detail.configure(state="normal")
+        self.detail.delete("1.0", "end")
+
+        if kind is None:
+            self.detail.insert("end", "左边选一个项目或一条线\n\n"
+                                      "上面那个框可以随便搜：\n"
+                                      "  魔女披肩 / 十刻雪宝 / 4.0mm / 主体\n")
+        elif kind == "project":
+            p = self.store.projects.get(rid)
+            if p:
+                self.detail.insert("end", _safe(p.show(self.store)))
+                if p.yarns:
+                    self.detail.insert("end", _safe("\n\n" + self.store.enough_report(p)))
+        else:
+            y = self.store.yarns.get(rid)
+            if y:
+                self.detail.insert("end", _safe(y.show()))
+                self.detail.insert("end", _safe("\n\n" + self.store.yarn_report(y.yarn_id)))
+
+        self.detail.configure(state="disabled")
+
+    # —— 动作 ——
+
+    def _current_project(self):
+        if self.selected and self.selected[0] == "project":
+            return self.store.projects.get(self.selected[1])
+        return None
+
+    def _current_yarn(self):
+        if self.selected and self.selected[0] == "yarn":
+            return self.store.yarns.get(self.selected[1])
+        return None
+
+    def _ask(self, title, fields, note=""):
+        dlg = Form(self, title, fields, note)
+        self.wait_window(dlg)
+        return dlg.result
+
+    def act_add_yarn(self):
+        data = self._ask("加一卷线", [
+            ("brand", "品牌", "text", "", None),
+            ("series", "系列", "text", "", None),
+            ("color", "颜色", "text", "", None),
+            ("code", "色号", "text", "", None),
+            ("skeins", "买了几团", "float", 1, None),
+            ("weight", "一团多少克", "float", 0, None),
+            ("price", "一团多少钱", "float", 0, None),
+        ], "只有品牌和系列是必填。克重和价格不记得就留 0。")
+        if not data:
+            return
+        if not data["brand"] or not data["series"]:
+            messagebox.showwarning("还差一点", "品牌和系列得填一个")
+            return
+        y = self.store.add_yarn(Yarn(
+            data["brand"], data["series"], color=data["color"],
+            color_code=data["code"], skeins=data["skeins"] or 1,
+            weight_g=data["weight"], price=data["price"]))
+        self.selected = ("yarn", y.yarn_id)
+        self.nb.select(1)
+        self.refresh()
+
+    def act_add_project(self):
+        data = self._ask("开一个新项目", [
+            ("name", "项目名", "text", "", None),
+            ("needle", "针号", "text", "4.0mm", None),
+            ("link", "图解/链接", "text", "", None),
+            ("total", "总进度（圈/行/份）", "int", 0, None),
+            ("unit", "进度单位", "text", "圈", None),
+            ("need", "预计用几团", "float", 0, None),
+        ], "总进度不填也行，之后可以用「记进度」。")
+        if not data:
+            return
+        if not data["name"] or not data["needle"]:
+            messagebox.showwarning("还差一点", "项目名和针号得填")
+            return
+        p = self.store.add_project(Project(
+            data["name"], data["needle"], link=data["link"],
+            total=data["total"], unit=data["unit"] or "圈",
+            need=data["need"]))
+        self.selected = ("project", p.project_id)
+        self.nb.select(0)
+        self.refresh()
+
+    def act_consume(self):
+        y = self._current_yarn()
+        data = self._ask("用掉线", [
+            ("yarn", "哪条线（编号或名字）", "text", y.yarn_id if y else "", None),
+            ("skeins", "用掉几团", "float", 0.5, None),
+        ], "0.5 就是半团，0.3 就是三成。不建项目，只扣库存。")
+        if not data:
+            return
+        try:
+            yy = self.store.consume(data["yarn"], data["skeins"])
+        except (KeyError, ValueError) as e:
+            messagebox.showerror("不行", str(e))
+            return
+        self.selected = ("yarn", yy.yarn_id)
+        self.nb.select(1)
+        self.refresh()
+
+    def act_mark(self):
+        p = self._current_project()
+        parts = [x.name for x in p.parts] if p else []
+        data = self._ask("记进度", [
+            ("project", "项目", "text", p.name if p else "", None),
+            ("part", "哪一段", "choice", parts[0] if parts else "", parts or None),
+            ("round_no", "做到第几圈/行", "int", 1, None),
+            ("stitch", "第几针", "int", 0, None),
+        ], "第 8 圈收尾、第 9 圈没起针，就填 9 和 0。")
+        if not data:
+            return
+        try:
+            self.store.mark_part(data["project"], data["part"],
+                                 data["round_no"], data["stitch"])
+        except (KeyError, ValueError) as e:
+            messagebox.showerror("不行", str(e))
+            return
+        self.selected = ("project", self.store.project(data["project"]).project_id)
+        self.nb.select(0)
+        self.refresh()
+
+    def act_done_part(self):
+        p = self._current_project()
+        parts = [x.name for x in p.parts] if p else []
+        data = self._ask("完成一段", [
+            ("project", "项目", "text", p.name if p else "", None),
+            ("part", "哪一段", "choice", parts[0] if parts else "", parts or None),
+        ], "打勾之后，下一段会自动成为「正在做」。")
+        if not data:
+            return
+        try:
+            self.store.complete_part(data["project"], data["part"])
+        except (KeyError, ValueError) as e:
+            messagebox.showerror("不行", str(e))
+            return
+        self.refresh()
+
+
+if __name__ == "__main__":
+    App().mainloop()
