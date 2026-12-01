@@ -560,6 +560,7 @@ class App(tk.Tk):
             weight_g=data["weight"], price=data["price"]))
         self.selected = ("yarn", y.yarn_id)
         self.nb.select(1)
+        self.kw_var.set("")      # 不然新加的会被搜索条件筛掉，看着像没加成功
         self.refresh()
 
     def act_add_project(self):
@@ -582,6 +583,7 @@ class App(tk.Tk):
             need=data["need"]))
         self.selected = ("project", p.project_id)
         self.nb.select(0)
+        self.kw_var.set("")      # 不然新加的会被搜索条件筛掉，看着像没加成功
         self.refresh()
 
     def act_consume(self):
