@@ -488,6 +488,17 @@ print(store.yarn_report(y.yarn_id))   # 反查
 
 ---
 
+## 授权
+
+**MIT** —— 随便用、随便改、随便拿去卖，只要保留原作者署名就行。
+
+详见 [LICENSE](LICENSE)。
+
+这个项目是两个人一起写的：主程序由 [anastasia-kitty](https://github.com/anastasia-kitty)
+和 DeepSeek Harness 协助完成，`钩织计数器.py` 由 `NamesBlues` 写。
+
+---
+
 ## 一些可能的下一步
 
 - 记织片密度（`10cm × 10cm = 22 针 × 28 行`），下次估算用线量就有依据
