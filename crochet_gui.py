@@ -14,32 +14,36 @@ from tkinter import ttk, messagebox
 from crochet import Store, Yarn, Project, Part
 
 # —— 配色 ——
-# 一套主题 = 六个颜色。换主题就是换这六个值，界面会整体改用它们。
+# 一套主题 = 七个颜色。换主题就是换这几个值，界面会整体改用它们。
 # 都是低饱和的浅色，看着不扎眼；深浅搭配保证文字读得清。
+#
+# "sw" 是色块用的颜色，专门代表这套主题的「感觉」，跟 accent 不是一回事：
+# 米黄那套的强调色是苔绿（做选中条很好看），但拿它当色块会跟浅绿撞车，
+# 所以单独给它配了个棕黄。
 THEMES = {
     "米黄": {                      # 现在这个：暖米白 + 苔绿
         "bg": "#faf7f2", "card": "#ffffff",
         "ink": "#33302c", "muted": "#8a8279",
         "accent": "#7a9e7e", "accent_dk": "#5f8263",
-        "hdr": "#e9e3d9",
+        "hdr": "#e9e3d9", "sw": "#b08d57",
     },
     "浅蓝": {
         "bg": "#f2f7fb", "card": "#ffffff",
         "ink": "#2c343a", "muted": "#7d8992",
         "accent": "#7ba3c0", "accent_dk": "#5d88a8",
-        "hdr": "#dde8f1",
+        "hdr": "#dde8f1", "sw": "#7ba3c0",
     },
     "浅粉": {
         "bg": "#fdf5f6", "card": "#ffffff",
         "ink": "#3a2f31", "muted": "#8f7d80",
         "accent": "#d0a0ac", "accent_dk": "#b57b8a",
-        "hdr": "#f4e3e6",
+        "hdr": "#f4e3e6", "sw": "#d0a0ac",
     },
     "浅绿": {
         "bg": "#f2f9f3", "card": "#ffffff",
         "ink": "#2f3831", "muted": "#7d8a80",
         "accent": "#74a87e", "accent_dk": "#568a63",
-        "hdr": "#dcebdf",
+        "hdr": "#dcebdf", "sw": "#74a87e",
     },
 }
 DEFAULT_THEME = "米黄"
@@ -259,7 +263,7 @@ class App(tk.Tk):
         theme_box.pack(side="left", padx=(18, 0))
         for name, pal in THEMES.items():
             sw = tk.Frame(theme_box, width=16, height=16,
-                          bg=pal["accent"], cursor="hand2",
+                          bg=pal["sw"], cursor="hand2",
                           highlightthickness=2,
                           highlightbackground=self._swatch_edge(name))
             sw.pack(side="left", padx=2)
